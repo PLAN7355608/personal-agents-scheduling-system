@@ -38,13 +38,15 @@ import { normalizeWorkerPermission, relayDenialMessage, relayToolAllowed, worker
 import { resolveDbPath, resolveWorkspaceRoot } from './src/paths.js'
 import {
   adoptSession, claimLane, ensureLane, findLaneRef, focusFromText, getLaneById, laneContext as laneRecentContext, laneKeyFor, listLanes, setLaneMeta,
-  nextQueuedOnLane, releaseLane, repairStuckLanes, sweepIdleLanes,
+  lanesBySession, nextQueuedOnLane, releaseLane, repairStuckLanes, sweepIdleLanes,
 } from './src/lanes.js'
 import { inferScope } from './src/scope.js'
 import { resolveTaskWorkspace } from './src/workspace.js'
 import { looksLikeFileTask, sniffFiles } from './src/filesniff.js'
 import { analyzeDeletionCommand } from './src/deletion-guard.js'
-import { readSessionHeader, readSessionEvents, sessionAgeDays, vetWorkerPreset } from './src/session-store.js'
+import { lastUserMessageAt, readSessionHeader, readSessionEvents, sessionAgeDays, vetWorkerPreset } from './src/session-store.js'
+import { decideAdoptMode } from './src/adopt-policy.js'
+import { describeSessions } from './src/session-catalog.js'
 import { auditWorkerGuidance, sessionHasManualInput } from './src/session-audit.js'
 import { addRevision, countRevisions, latestRevision, scanRecentFiles } from './src/revisions.js'
 import { costFor, costTotals, estimateCost, extractUsage, recordUsage } from './src/cost.js'
@@ -1020,40 +1022,116 @@ export function apply(ctx, config) {
   }))
 
   // 已登记会话的 resume 句柄（老会话要先 resume 才能当工人）
-  const adoptedHandles = new Map() // laneId -> { sessionId, dispose }
+  const adoptedHandles = new Map() // laneId -> { sessionId, dispose, created }
   async function disposeAdoptedHandle(laneId) {
     const h = adoptedHandles.get(laneId)
     if (!h) return
     adoptedHandles.delete(laneId)
-    try { if (typeof h.dispose === 'function') await h.dispose() } catch { /* ignore */ }
+    // 只 dispose 我们自己 create 的会话；主人原本的会话 unload 会影响他正在聊的窗口
+    if (h.created !== false) {
+      try { if (typeof h.dispose === 'function') await h.dispose() } catch { /* ignore */ }
+    }
   }
+
+  ctx.tools.register(defineTool({
+    name: 'secretary_sessions',
+    description:
+      '会话嗅探（只读）：列出本机 DSH 会话，带预设/最后活跃/是否已登记成线，用来挑一个拉进 PASS 干活。' +
+      '不改任何东西；登记请用 secretary_adopt。',
+    parameters: {
+      limit: { type: 'number', description: '最多列几个，默认 20' },
+      unregistered: { type: 'boolean', description: 'true = 只看还没登记的' },
+      q: { type: 'string', description: '可选：按会话 id / 工作目录 / 预设过滤' },
+      hours: { type: 'number', description: '可选：只看最近多少小时内活跃过的' },
+    },
+    output: JSON_OUTPUT,
+    async execute(args, exec) {
+      let caller = ''
+      try { caller = agentSessionId(exec) || '' } catch { caller = '' }
+      const { sessions, unregisteredCount } = describeSessions(db, {
+        limit: Math.max(1, Math.min(100, Number(args?.limit) || 20)),
+        unregistered: args?.unregistered === true,
+        q: String(args?.q || ''),
+        hours: Number(args?.hours) || 0,
+        current: caller,
+        workerPreset: cfg.workerPreset,
+      })
+      return {
+        ok: true,
+        workerPreset: cfg.workerPreset,
+        total: sessions.length,
+        unregistered: unregisteredCount,
+        sessions,
+        message: '共 ' + sessions.length + ' 个会话' + (unregisteredCount ? '，其中 ' + unregisteredCount + ' 个还没登记' : '') +
+          '。默认规则：工人预设→直接复用；其它预设→seed 复制一份（原会话不动）。',
+      }
+    },
+  }))
 
   ctx.tools.register(defineTool({
     name: 'secretary_adopt',
     description:
-      '把一个已有会话登记为这条线的工人（任何会话都行，包括老会话）。默认只接受工人预设；' +
-      'mode=seed 时把老会话的历史事件复制进一个全新的工人会话（带记忆、工具是工人的）。',
+      '把一个已有会话拉进 PASS：op=register（默认）登记成这条线的工人，op=release 注销（只解除绑定，不关原会话）。' +
+      '默认策略：工人预设→直接复用；其它预设（比如默认的对话预设）→seed，把历史复制进一个全新工人会话，原会话一个字不动。',
     parameters: {
-      session_id: { type: 'string', required: true, description: '要登记的会话 id（DSH session id，可在会话里复制）' },
-      lane_key: { type: 'string', description: '可选：登记到哪条线（默认当前会话这条线）' },
-      label: { type: 'string', description: '可选：线的名字，例如「项目A-重构」' },
+      op: { type: 'string', description: 'register（默认）| release（注销登记）' },
+      session_id: { type: 'string', required: true, description: '会话 id（DSH session id）；release 时也可用' },
+      lane_key: { type: 'string', description: '可选：登记到哪条线（默认当前会话这条线）；release 时可指定线' },
+      label: { type: 'string', description: '可选：线的名字，例如「后端架构」' },
       permission: { type: 'string', description: '可选：这条线的权限档（read-only|workspace-write|danger-full-access|auto-review）' },
       backfill: { type: 'boolean', description: '可选：任务结束后把回执写回这条线对应的来源会话（回填）' },
-      mode: { type: 'string', description: '可选：reuse（默认，直接复用会话）| seed（把历史复制进新工人会话，适合老会话）' },
-      force: { type: 'boolean', description: '可选：reuse 时允许非工人预设的会话直接当工人（有风险，可能不按工人方式干活）' },
+      mode: { type: 'string', description: '可选：reuse（直接复用）| seed（复制历史进新工人会话）。不填按预设自动决定' },
+      force: { type: 'boolean', description: '可选：强制 reuse 非工人预设/正在聊的会话（会缺 work_finish，任务可能卡 running）' },
     },
     output: JSON_OUTPUT,
     async execute(args, exec) {
       const target = String(args?.session_id || '').trim()
       if (!target) return { ok: false, message: 'session_id 不能为空' }
+      const op = String(args?.op || 'register').toLowerCase()
       let caller = ''
       try { caller = agentSessionId(exec) || '' } catch { caller = '' }
+      const agents = svc(ctx, 'agents')
+      if (!agents || typeof agents.get !== 'function') return { ok: false, message: 'agents 服务不可用' }
+
+      // ---- 注销：只解除绑定，绝不关闭主人原来的会话 ----
+      if (op === 'release') {
+        let lanes = lanesBySession(db, target)
+        const laneKeyArg = String(args?.lane_key || '').trim()
+        if (laneKeyArg) {
+          const found = findLaneRef(db, laneKeyArg)
+          if (found) lanes = lanes.filter((l) => l.id === found.id)
+        }
+        if (!lanes.length) return { ok: false, message: '这个会话没有登记在任何线上：' + target }
+        const released = []
+        for (const l of lanes) {
+          const h = adoptedHandles.get(l.id)
+          adoptedHandles.delete(l.id)
+          if (h && h.created !== false) {
+            try { if (typeof h.dispose === 'function') await h.dispose() } catch { /* ignore */ }
+          }
+          releaseLane(db, l.id, { keepSession: false })
+          appendEvent(db, {
+            type: EVENT_TYPE.SESSION_RELEASED,
+            ownerId: cfg.ownerId,
+            workitemId: l.currentWorkitemId || null,
+            sessionId: target,
+            actor: ACTOR.OWNER,
+            payload: { laneId: l.id, label: l.label, createdByKernel: !!(h && h.created !== false) },
+          })
+          released.push({ laneId: l.id, label: l.label })
+        }
+        return {
+          ok: true,
+          op: 'release',
+          session_id: target,
+          released,
+          message: '已注销 ' + released.length + ' 条线的绑定；原会话没有关闭，可以继续聊。',
+        }
+      }
+
       const key = args?.lane_key
         ? String(args.lane_key)
         : laneKeyFor({ sessionId: caller, channel: 'gui', peer: cfg.ownerId })
-      const mode = args?.mode === 'seed' ? 'seed' : 'reuse'
-      const agents = svc(ctx, 'agents')
-      if (!agents || typeof agents.get !== 'function') return { ok: false, message: 'agents 服务不可用' }
 
       let lane = null
       try {
@@ -1064,12 +1142,31 @@ export function apply(ctx, config) {
 
       try {
         const header = readSessionHeader(target)
+        if (!header) return { ok: false, message: '读不到这个会话（不是本机会话？）：' + target }
+        // 登记策略集中在 adopt-policy：默认「工人预设→reuse、其它→seed」，正在聊的会话不许抢
+        const policy = decideAdoptMode({
+          requestedMode: args?.mode,
+          preset: header.agentPreset,
+          workerPreset: cfg.workerPreset,
+          lastUserMessageAt: lastUserMessageAt(target),
+          force: args?.force === true,
+        })
+        if (!policy.ok) {
+          return { ok: false, policy: { mode: policy.mode, reason: policy.reason }, message: policy.reason + '（登记未执行）' }
+        }
+        const mode = policy.mode
         if (mode === 'seed') {
-          const max = Number(cfg.seedMaxEvents) || 500
+          const max = Number(cfg.seedMaxEvents) || 2000
           const { events, header: h2 } = readSessionEvents(target)
           const h = h2 || header
           if (!events.length) return { ok: false, message: '读不到这个会话的历史事件（可能不是本机会话）' }
-          if (events.length > max) return { ok: false, message: '会话事件太多（' + events.length + ' 条 > 上限 ' + max + '），暂不支持 seed' }
+          if (events.length > max) {
+            return {
+              ok: false,
+              message: '会话事件太多（' + events.length + ' 条 > 上限 ' + max + '），seed 会被拒绝。' +
+                '可以把配置 seedMaxEvents 调大，或先在这个会话里做个总结再登记。',
+            }
+          }
           if (typeof agents.create !== 'function') return { ok: false, message: '不支持创建会话（agents.create）' }
           const newId = 'session-' + randomUUID()
           const handle = await agents.create({
@@ -1085,7 +1182,7 @@ export function apply(ctx, config) {
           })
           const created = (handle && handle.agent && handle.agent.id) || newId
           await disposeAdoptedHandle(lane.id)
-          adoptedHandles.set(lane.id, { sessionId: created, dispose: handle ? handle.dispose : null })
+          adoptedHandles.set(lane.id, { sessionId: created, dispose: handle ? handle.dispose : null, created: true })
           adoptSession(db, lane.id, created, {
             label: args?.label ? String(args.label) : null,
             permission: args?.permission ? String(args.permission) : null,
@@ -1098,8 +1195,10 @@ export function apply(ctx, config) {
             session_id: created,
             from: target,
             seeded: true,
+            mode: 'seed',
+            policyReason: policy.reason,
             events: events.length,
-            message: '已从老会话复制 ' + events.length + ' 条历史，生成新工人会话 ' + created,
+            message: '已从老会话复制 ' + events.length + ' 条历史，生成新工人会话 ' + created + '；原会话没动，可以继续聊。',
           }
         }
 
@@ -1114,13 +1213,17 @@ export function apply(ctx, config) {
           const handle = await agents.resume({ resumeSessionId: target })
           if (!handle || !handle.agent) return { ok: false, message: '恢复会话失败：' + target }
           resumed = true
-          adoptedHandles.set(target, handle)
+          adoptedHandles.set(target, { sessionId: target, dispose: handle ? handle.dispose : null, created: false })
         }
         const prev = adoptedHandles.get(lane.id)
-        if (prev && prev.sessionId !== target) { adoptedHandles.delete(lane.id); try { if (prev.dispose) await prev.dispose() } catch { /* ignore */ } }
+        if (prev && prev.sessionId !== target) {
+          adoptedHandles.delete(lane.id)
+          // 只清理我们自己创建的会话；主人原来的会话不 unload
+          if (prev.created !== false) { try { if (prev.dispose) await prev.dispose() } catch { /* ignore */ } }
+        }
         if (resumed) {
           const handle = adoptedHandles.get(target)
-          adoptedHandles.set(lane.id, { sessionId: target, dispose: handle ? handle.dispose : null })
+          adoptedHandles.set(lane.id, { sessionId: target, dispose: handle ? handle.dispose : null, created: false })
           adoptedHandles.delete(target)
         }
         adoptSession(db, lane.id, target, {
@@ -1140,7 +1243,9 @@ export function apply(ctx, config) {
           preset: preset || '(未知)',
           self: caller === target,
           resumed,
-          warning: oldWarning || null,
+          mode: 'reuse',
+          policyReason: policy.reason,
+          warning: [policy.warning, oldWarning].filter(Boolean).join('；') || null,
           message: '已登记：' + target + ' → 线 ' + lane.id +
             (caller === target ? '（就地执行）' : resumed ? '（已从磁盘恢复）' : '') + oldWarning,
         }
@@ -2891,6 +2996,15 @@ export function apply(ctx, config) {
                   limit: Number(url.searchParams.get('limit')) || 50,
                 }),
               }
+            } else if (path === '/sessions') {
+              const { sessions, unregisteredCount } = describeSessions(db, {
+                limit: Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 30)),
+                unregistered: url.searchParams.get('unregistered') === '1',
+                q: url.searchParams.get('q') || '',
+                hours: Number(url.searchParams.get('hours')) || 0,
+                workerPreset: cfg.workerPreset,
+              })
+              body = { ok: true, workerPreset: cfg.workerPreset, unregistered: unregisteredCount, sessions }
             } else if (path === '/channels') {
               body = { ok: true, policies: listPolicies(db) }
             } else if (path === '/outbox') {
@@ -3091,3 +3205,8 @@ export function apply(ctx, config) {
 }
 
 export { DELIVERY_LEVEL }
+
+
+
+
+

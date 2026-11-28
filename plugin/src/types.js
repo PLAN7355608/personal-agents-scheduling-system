@@ -104,6 +104,7 @@ export const EVENT_TYPE = Object.freeze({
   MEMORY_SUPERSEDED: 'memory.superseded',
   SESSION_BOUND: 'session.bound',
   SESSION_ROTATED: 'session.rotated',
+  SESSION_RELEASED: 'session.released',
   SESSION_ERROR: 'session.error',
   CHANNEL_HEALTH: 'channel.health',
   BUDGET_CONSUMED: 'budget.consumed',
@@ -130,3 +131,4 @@ export const ACTOR = Object.freeze({
   WORKER: 'worker',
   SYSTEM: 'system',
 });
+

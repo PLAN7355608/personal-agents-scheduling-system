@@ -34,6 +34,12 @@ window.__ModuleLoader__.load({
     }
     const SOURCE_TEXT = { auto: '自动', suggest: '建议', manual: '手填' }
     function statusText(s) { return STATUS_TEXT[s] || String(s || '') }
+    function fmtDurMs(ms) {
+      if (ms == null || isNaN(ms) || ms < 0) return ''
+      if (ms < 60000) return Math.round(ms / 1000) + 's'
+      if (ms < 3600000) return Math.round(ms / 60000) + ' 分钟'
+      return (ms / 3600000).toFixed(1) + ' 小时'
+    }
     function baseName(p) { return String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '' }
     function scopeChip(w, laneById) {
       const project = baseName(w.projectRoot)
@@ -94,15 +100,17 @@ window.__ModuleLoader__.load({
 
 // 任务视图：树（outline）+ 泳道（线时间条）。数据来自 /secretary/v1/tree。
 function TreeAndLanes(props) {
-  // 面板里任何渲染异常都不能把胶囊一起带走：出错就静默隐藏这个视图
+  // 面板里任何渲染异常都不能把胶囊一起带走；但错误必须看得见（曾经静默 null，排查不到）
   try {
     return TreeAndLanesInner(props)
   } catch (e) {
-    return null
+    const bad = (props && props.C && props.C.bad) || '#ff7a7a'
+    return h('div', { style: { fontSize: 10.5, color: bad, marginBottom: 6 } },
+      '任务视图出错：' + String((e && e.message) || e))
   }
 }
 
-function TreeAndLanesInner({ C, h }) {
+function TreeAndLanesInner({ C, h, openDetail, detailId }) {
   const [view, setView] = React.useState('')
   const [data, setData] = React.useState(null)
   const [err, setErr] = React.useState('')
@@ -135,14 +143,22 @@ function TreeAndLanesInner({ C, h }) {
   const fmtDur = (ms) => (ms == null ? '' : ms < 60000 ? Math.round(ms / 1000) + 's' : ms < 3600000 ? Math.round(ms / 60000) + 'm' : (ms / 3600000).toFixed(1) + 'h')
   const meta = (w) => [stText(w.status), fmtDur(w.durationMs != null ? w.durationMs : (w.status === 'running' ? Date.now() - w.createdAt : null)), w.acceptanceTotal ? '验收 ' + w.acceptanceDone + '/' + w.acceptanceTotal : '', w.evidenceCount ? '证据 ' + w.evidenceCount : '', w.reviewMode && w.reviewMode !== 'self' ? '验收方 ' + w.reviewMode : '']
     .filter(Boolean).join(' · ')
-  const taskRow = (w, indent) => h('div', {
+  const taskRow = (w, indent) => h('div', Object.assign({
     key: w.id,
-    style: { marginLeft: indent || 0, padding: '2px 0 2px 8px', borderLeft: '2px solid ' + C.border, marginBottom: 2 },
-  },
+    onClick: openDetail ? () => openDetail(w.id) : undefined,
+    title: '点击查看详情',
+    style: {
+      marginLeft: indent || 0, padding: '2px 4px 2px 8px', borderLeft: '2px solid ' + C.border, marginBottom: 2,
+      borderRadius: 4,
+      cursor: openDetail ? 'pointer' : 'default',
+      background: detailId === w.id ? 'rgba(142,168,255,0.12)' : 'transparent',
+    },
+  }, openDetail ? hoverable(detailId === w.id ? 'rgba(142,168,255,0.12)' : 'transparent') : {}),
   h('div', { style: { fontSize: 11.5, color: C.fg, display: 'flex', gap: 6, alignItems: 'baseline' } },
     dot(color(w.status)),
     h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (w.intent || w.id).slice(0, 60)),
-    h('span', { style: { fontSize: 10, color: color(w.status), flexShrink: 0 } }, stText(w.status))),
+    h('span', { style: { fontSize: 10, color: color(w.status), flexShrink: 0 } }, stText(w.status)),
+    openDetail ? h('span', { style: { fontSize: 11, color: C.dim, flexShrink: 0 } }, '›') : null),
   h('div', { style: { fontSize: 9.6, color: C.dim, marginLeft: 13 } }, meta(w)))
   const groupBlock = (g) => {
     const off = !!collapsed[g.id]
@@ -204,9 +220,12 @@ function TreeAndLanesInner({ C, h }) {
           })),
           (l.items || []).map((it) => h('div', {
             key: it.id,
-            title: (it.intent || it.id) + ' · ' + stText(it.status) + (it.durationMs != null ? ' · ' + fmtDur(it.durationMs) : '') + (it.acceptanceTotal ? ' · 验收 ' + it.acceptanceDone + '/' + it.acceptanceTotal : ''),
+            onClick: openDetail ? () => openDetail(it.id) : undefined,
+            title: (it.intent || it.id) + ' · ' + stText(it.status) + (it.durationMs != null ? ' · ' + fmtDur(it.durationMs) : '') + (it.acceptanceTotal ? ' · 验收 ' + it.acceptanceDone + '/' + it.acceptanceTotal : '') + (openDetail ? ' · 点击查看详情' : ''),
             style: {
               position: 'absolute', top: 2, height: 9, borderRadius: 3,
+              cursor: openDetail ? 'pointer' : 'default',
+              outline: detailId === it.id ? '1px solid ' + C.accent : 'none',
               left: Math.max(0, pct(it.from)) + '%',
               width: Math.max(1.5, pct(Math.max(it.to, it.from + span * 0.004)) - Math.max(0, pct(it.from))) + '%',
               background: color(it.status), opacity: it.status === 'done' ? 0.55 : 0.9,
@@ -245,6 +264,14 @@ function TreeAndLanesInner({ C, h }) {
       try { navigator.clipboard.writeText(String(text)) } catch { /* ignore */ }
     }
 
+    // 可点行的 hover 反馈（内联样式没有 :hover，用事件改背景）
+    function hoverable(restBg) {
+      return {
+        onMouseEnter: (e) => { e.currentTarget.style.background = 'rgba(142,168,255,0.13)' },
+        onMouseLeave: (e) => { e.currentTarget.style.background = restBg || '' },
+      }
+    }
+
     function Pill() {
       const { data, err, refresh } = usePanel()
       const [open, setOpen] = React.useState(false)
@@ -262,6 +289,7 @@ function TreeAndLanesInner({ C, h }) {
       const costMonth = (data && data.costMonth) || { tokens: 0, costCny: 0 }
       const httpResults = (data && data.httpResults) || []
       const needs = active.filter((w) => w.needsHuman)
+      const submitted = active.filter((w) => w.status === 'submitted')
       const nActive = active.length
       const nNeeds = needs.length
       const tone = err ? C.bad : (nNeeds > 0 ? C.warn : C.ok)
@@ -296,6 +324,64 @@ function TreeAndLanesInner({ C, h }) {
         }
       }
 
+      // 详情卡片：点开任务就出现在面板顶部，不用往下滚
+      const detailView = () => detail
+        ? h('div', {
+            style: {
+              margin: '0 0 8px', border: '1px solid ' + C.accent, borderRadius: 8,
+              padding: '8px 10px', background: 'rgba(142,168,255,0.08)',
+            },
+          },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', marginBottom: 4 } },
+            h('span', { style: { fontSize: 11.5, fontWeight: 600 } }, '详情 ' + detail.id.slice(0, 14)),
+            h('span', { style: { fontSize: 10.5, color: C.dim, cursor: 'pointer' }, onClick: () => setDetail(null) }, '✕ 收起')),
+          detail.loading ? h('div', { style: { fontSize: 11, color: C.dim } }, '加载中…') : null,
+          detail.error ? h('div', { style: { fontSize: 11, color: C.bad } }, '加载失败：' + detail.error) : null,
+          detail.data
+            ? h('div', null,
+                h('div', { style: { fontSize: 10.5, color: C.dim, margin: '4px 0' } },
+                  '步骤 ' + (detail.data.summary ? detail.data.summary.steps : 0) +
+                  (detail.data.summary && detail.data.summary.toolFail ? '（失败 ' + detail.data.summary.toolFail + '）' : '') +
+                  ' · 产物 ' + (detail.data.summary ? detail.data.summary.artifacts : 0) +
+                  (detail.data.summary && detail.data.summary.durationMs ? ' · ' + Math.round(detail.data.summary.durationMs / 1000) + 's' : '')),
+                detail.data.workitem && detail.data.workitem.sessionId
+                  ? h('div', {
+                      style: { fontSize: 10.5, color: C.accent, cursor: 'pointer', marginBottom: 4 },
+                      onClick: () => copyText(detail.data.workitem.sessionId),
+                    }, '会话 ' + String(detail.data.workitem.sessionId).replace(/^session-/, '').slice(0, 8) + '（点击复制）')
+                  : null,
+                detail.data.workitem && detail.data.workitem.laneId
+                  ? h('div', { style: { fontSize: 10.5, color: C.dim, marginBottom: 2 } },
+                      '线 ' + (() => {
+                        const lane = laneById[detail.data.workitem.laneId]
+                        return lane ? (lane.label || String(lane.key || '').replace(/^session:/, '会话 ').replace(/^peer:/, '通道 ')) : detail.data.workitem.laneId
+                      })())
+                  : null,
+                detail.data.workitem && detail.data.workitem.workspace
+                  ? h('div', { style: { fontSize: 10.5, color: C.dim, marginBottom: 2 } },
+                      '工作区 ' + detail.data.workitem.workspace)
+                  : null,
+                detail.data.workitem && (detail.data.workitem.projectRoot || detail.data.workitem.scope)
+                  ? h('div', { style: { fontSize: 10.5, color: C.dim, marginBottom: 4 } },
+                      '项目 ' + (baseName(detail.data.workitem.projectRoot) || '—') +
+                      (detail.data.workitem.scope ? ' / ' + detail.data.workitem.scope : '') +
+                      '（' + (SOURCE_TEXT[detail.data.workitem.scopeSource] || detail.data.workitem.scopeSource || '—') +
+                      (detail.data.workitem.scopeConfidence ? ' ' + Math.round(detail.data.workitem.scopeConfidence * 100) + '%' : '') + '）')
+                  : null,
+                (detail.data.steps || []).slice(-8).map((s, i) => h('div', {
+                  key: i,
+                  style: { fontSize: 10.5, color: s.ok ? C.dim : C.bad, marginBottom: 2 },
+                }, (s.ok ? '✓ ' : '✗ ') + (s.tool || '?') + (s.durationMs !== null && s.durationMs !== undefined ? ' ' + s.durationMs + 'ms' : ''))),
+                (detail.data.artifacts || []).length
+                  ? h('div', { style: { fontSize: 10.5, color: C.dim, marginTop: 4 } },
+                      '产物：' + detail.data.artifacts.map((a) => String(a.path).split(/[\\/]/).pop()).join('、'))
+                  : null,
+                detail.data.summary && detail.data.summary.failure
+                  ? h('div', { style: { fontSize: 10.5, color: C.bad, marginTop: 4 } }, '失败原因：' + String(detail.data.summary.failure).slice(0, 120))
+                  : null)
+            : null)
+        : null
+
       return h('div', {
         style: {
           position: 'fixed', right: 16, bottom: 16, zIndex: 9000,
@@ -306,41 +392,96 @@ function TreeAndLanesInner({ C, h }) {
       open
         ? h('div', {
             style: {
-              width: 320, maxHeight: '60vh', overflow: 'auto', marginBottom: 8,
+              width: 'min(340px, calc(100vw - 24px))', maxHeight: '60vh', overflow: 'auto', marginBottom: 8,
               background: C.card, border: '1px solid ' + C.border, borderRadius: 12,
               boxShadow: '0 12px 32px rgba(0,0,0,0.35)', padding: '10px 12px',
             },
           },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 } },
             h('div', { style: { fontSize: 13, fontWeight: 600 } }, '个人 Agent 秘书'),
-            h('div', { style: { fontSize: 11, color: C.dim } }, '面板可批'),
+            h('div', { style: { fontSize: 11, color: C.dim } }, '点任务看详情'),
           ),
           h('div', { style: { fontSize: 11.5, color: C.dim, marginBottom: 8 } },
             '在办 ' + nActive + ' · 干活线 ' + activeLanes + ' · 需要人 ' + nNeeds + ' · 完成 ' + (counts.done || 0) +
             ' · 失败 ' + (counts.failed || 0) + ' · 卡住 ' + (counts.blocked || 0)),
-          h('div', { style: { fontSize: 10.5, color: C.dim, marginBottom: 6 } },
-            '今日 tokens ' + costToday.tokens +
-            (costToday.costCny > 0 ? ' · ¥' + Number(costToday.costCny).toFixed(2) : '') +
-            ' ｜ 本月 ' + costMonth.tokens +
-            (costMonth.costCny > 0 ? ' · ¥' + Number(costMonth.costCny).toFixed(2) : '')),
-          (data && data.system)
-            ? h('div', { style: { fontSize: 10.5, color: data.system.overloaded ? C.warn : C.dim, marginBottom: 6 } },
-                '资源 · 内存 ' + (data.system.memUsedPercent == null ? '—' : data.system.memUsedPercent + '%') +
-                ' · 负载 ' + (data.system.loadKnown ? Number(data.system.load1 || 0).toFixed(2) : '—') +
+          h('div', { style: { fontSize: 10.5, color: (data && data.system && data.system.overloaded) ? C.warn : C.dim, marginBottom: 6 } },
+            '今日 ' + costToday.tokens + ' tok' + (costToday.costCny > 0 ? '/¥' + Number(costToday.costCny).toFixed(2) : '') +
+            ' ｜ 本月 ' + costMonth.tokens + ' tok' +
+            (data && data.system
+              ? ' ｜ 内存 ' + (data.system.memUsedPercent == null ? '—' : data.system.memUsedPercent + '%') +
                 ' · 工人 ' + (data.workers || 0) + '/' + (data.system.concurrency == null ? '?' : data.system.concurrency) +
-                (data.system.overloaded ? ' · 过载中' : ''))
-            : null,
+                (data.system.overloaded ? ' · 过载中' : '')
+              : '')),
           ((data && data.alerts) || []).length
             ? h('div', { style: { marginBottom: 6 } },
-                (data.alerts || []).slice(0, 4).map((a, i) => h('div', {
+                (data.alerts || []).slice(0, 4).map((a, i) => h('div', Object.assign({
                   key: 'alert' + i,
+                  onClick: a.workitemId ? () => openDetail(a.workitemId) : undefined,
+                  title: a.workitemId ? '点击查看这个任务的详情' : undefined,
                   style: {
                     fontSize: 10.5, marginBottom: 2, padding: '2px 6px', borderRadius: 6,
+                    cursor: a.workitemId ? 'pointer' : 'default',
                     color: a.level === 'warn' ? C.warn : C.dim,
                     background: a.level === 'warn' ? 'rgba(220,170,60,0.12)' : 'rgba(255,255,255,0.05)',
                   },
-                }, (a.level === 'warn' ? '⚠ ' : '· ') + a.text)))
+                }, a.workitemId ? hoverable(a.level === 'warn' ? 'rgba(220,170,60,0.12)' : 'rgba(255,255,255,0.05)') : {}),
+                (a.level === 'warn' ? '⚠ ' : '· ') + a.text + (a.workitemId ? ' →' : ''))))
             : null,
+          h('div', {
+            style: (submitted.length + toolReqs.pending) > 0
+              ? {
+                  marginBottom: 8, padding: '6px 8px', borderRadius: 8,
+                  background: 'rgba(255,184,77,0.07)', border: '1px solid rgba(255,184,77,0.25)',
+                }
+              : {
+                  marginBottom: 8, padding: '6px 8px', borderRadius: 8,
+                  background: 'rgba(255,255,255,0.03)', border: '1px solid ' + C.border,
+                },
+          },
+          h('div', {
+            style: {
+              fontSize: 11.5, fontWeight: 600, marginBottom: 4,
+              color: (submitted.length + toolReqs.pending) > 0 ? C.warn : C.dim,
+            },
+          }, '需要你拍板（' + (submitted.length + toolReqs.pending) + '）'),
+          (submitted.length + toolReqs.pending) === 0
+            ? h('div', { style: { fontSize: 10.5, color: C.dim } }, '现在没有要你拍板的事。')
+            : null,
+          submitted.map((w) => h('div', Object.assign({
+                key: 'sub-' + w.id,
+                onClick: () => openDetail(w.id),
+                title: '点击查看详情；验收请在对话里说「通过」或「驳回 + 理由」',
+                style: {
+                  fontSize: 11, color: C.fg, cursor: 'pointer', padding: '3px 6px', borderRadius: 6,
+                  background: 'rgba(200,160,60,0.12)', marginBottom: 3,
+                },
+              }, hoverable('rgba(200,160,60,0.12)')),
+              '待验收 · ' + (w.intent || w.id).slice(0, 36) + ' ›',
+              h('span', { style: { fontSize: 9.6, color: C.dim, marginLeft: 6 } }, '对话里说「通过/驳回」'))),
+              toolReqs.items.map((r) => h('div', {
+                key: r.id,
+                style: {
+                  padding: '5px 7px', marginBottom: 5, borderRadius: 8,
+                  background: 'rgba(255,184,77,0.10)', border: '1px solid rgba(255,184,77,0.25)',
+                },
+              },
+              h('div', { style: { fontSize: 11, color: C.fg, lineHeight: 1.4 } }, '工具申请 · ' + r.tool + '：' + String(r.reason || '').slice(0, 60)),
+              h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
+                h('span', {
+                  onClick: () => busyId !== r.id && decideRequest(r.id, true),
+                  style: {
+                    fontSize: 11, padding: '2px 10px', borderRadius: 999, cursor: busyId === r.id ? 'default' : 'pointer',
+                    background: 'rgba(90,209,138,0.20)', color: C.ok, opacity: busyId === r.id ? 0.6 : 1,
+                  },
+                }, '批准'),
+                h('span', {
+                  onClick: () => busyId !== r.id && decideRequest(r.id, false),
+                  style: {
+                    fontSize: 11, padding: '2px 10px', borderRadius: 999, cursor: busyId === r.id ? 'default' : 'pointer',
+                    background: 'rgba(255,122,122,0.16)', color: C.bad, opacity: busyId === r.id ? 0.6 : 1,
+                  },
+                }, '拒绝'))))),
+          detailView(),
           h('div', { style: { display: 'flex', gap: 6, marginBottom: 6 } },
             h('span', {
               onClick: () => setShowAll(false),
@@ -350,7 +491,7 @@ function TreeAndLanesInner({ C, h }) {
               onClick: () => setShowAll(true),
               style: tabStyle(showAll),
             }, '看全部（含最近结束）')),
-          h(TreeAndLanes, { C, h }),
+          h(TreeAndLanes, { C, h, openDetail, detailId: detail && detail.id }),
           err
             ? h('div', { style: { fontSize: 11.5, color: C.bad, marginBottom: 6 } }, '接口错误：' + err)
             : null,
@@ -365,9 +506,6 @@ function TreeAndLanesInner({ C, h }) {
                 statusText(r.status) + ' · ' + (r.intent || r.id).slice(0, 34) +
                 (r.artifacts && r.artifacts.length ? ' · 产物 ' + r.artifacts.length : ''))))
             : null,
-          (httpResults.length || (data && (data.briefings || []).length) || (data && data.archive))
-            ? null
-            : null,
           (data && (data.briefings || []).length)
             ? h('div', { style: { fontSize: 11, color: C.fg, marginBottom: 6, padding: '4px 6px', borderRadius: 6, background: 'rgba(120,160,255,0.10)' } },
                 h('div', { style: { color: C.dim, marginBottom: 2 } }, '最新简报：'),
@@ -376,36 +514,9 @@ function TreeAndLanesInner({ C, h }) {
           (data && data.archive)
             ? h('div', { style: { fontSize: 11, color: C.ok, marginBottom: 6 } }, '归档候选：' + (data.archive.count || 0) + ' 个（只提议）')
             : null,
-          toolReqs.pending > 0
-            ? h('div', { style: { marginBottom: 8 } },
-                h('div', { style: { fontSize: 11, color: C.warn, marginBottom: 4 } }, '工具申请待批（' + toolReqs.pending + '）：'),
-                toolReqs.items.map((r) => h('div', {
-                  key: r.id,
-                  style: {
-                    padding: '5px 7px', marginBottom: 5, borderRadius: 8,
-                    background: 'rgba(255,184,77,0.10)', border: '1px solid rgba(255,184,77,0.25)',
-                  },
-                },
-                h('div', { style: { fontSize: 11, color: C.fg, lineHeight: 1.4 } }, r.tool + '：' + String(r.reason || '').slice(0, 60)),
-                h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
-                  h('span', {
-                    onClick: () => busyId !== r.id && decideRequest(r.id, true),
-                    style: {
-                      fontSize: 11, padding: '2px 10px', borderRadius: 999, cursor: busyId === r.id ? 'default' : 'pointer',
-                      background: 'rgba(90,209,138,0.20)', color: C.ok, opacity: busyId === r.id ? 0.6 : 1,
-                    },
-                  }, '批准'),
-                  h('span', {
-                    onClick: () => busyId !== r.id && decideRequest(r.id, false),
-                    style: {
-                      fontSize: 11, padding: '2px 10px', borderRadius: 999, cursor: busyId === r.id ? 'default' : 'pointer',
-                      background: 'rgba(255,122,122,0.16)', color: C.bad, opacity: busyId === r.id ? 0.6 : 1,
-                    },
-                  }, '拒绝')))))
-            : null,
           showAll
             ? ((data && data.recent && data.recent.length)
-                ? data.recent.map((w) => h('div', {
+                ? data.recent.map((w) => h('div', Object.assign({
                     key: w.id,
                     onClick: () => openDetail(w.id),
                     style: {
@@ -413,7 +524,7 @@ function TreeAndLanesInner({ C, h }) {
                       background: detail && detail.id === w.id ? 'rgba(142,168,255,0.14)' : 'rgba(255,255,255,0.03)',
                       borderLeft: '3px solid ' + (w.status === 'done' ? C.ok : (w.status === 'failed' ? C.bad : C.dim)),
                     },
-                  },
+                  }, hoverable(detail && detail.id === w.id ? 'rgba(142,168,255,0.14)' : 'rgba(255,255,255,0.03)')),
                   h('div', { style: { fontSize: 12, lineHeight: 1.4 } }, dot(w.status === 'done' ? C.ok : (w.status === 'failed' ? C.bad : C.dim)), (w.intent || '(无描述)').slice(0, 80)),
                   scopeChip(w, laneById),
                   h('div', { style: { fontSize: 10.5, color: C.dim, marginTop: 2 } },
@@ -430,7 +541,7 @@ function TreeAndLanesInner({ C, h }) {
                 : h('div', { style: { fontSize: 12, color: C.dim } }, '最近没有结束的任务。'))
             : (nActive === 0
                 ? h('div', { style: { fontSize: 12, color: C.dim } }, '现在没有在办的事。')
-                : active.slice(0, 8).map((w) => h('div', {
+                : active.slice(0, 8).map((w) => h('div', Object.assign({
                     key: w.id,
                     onClick: () => openDetail(w.id),
                     style: {
@@ -438,13 +549,15 @@ function TreeAndLanesInner({ C, h }) {
                       background: 'rgba(255,255,255,0.04)',
                       borderLeft: '3px solid ' + (w.needsHuman ? C.warn : C.accent),
                     },
-                  },
+                  }, hoverable('rgba(255,255,255,0.04)')),
                   h('div', { style: { fontSize: 12, lineHeight: 1.4 } },
                     dot(w.needsHuman ? C.warn : C.accent),
                     (w.intent || '(无描述)').slice(0, 80)),
                   scopeChip(w, laneById),
                   h('div', { style: { fontSize: 10.5, color: C.dim, marginTop: 2 } },
-                    statusText(w.status) + ' · ' + w.id.slice(0, 14) +
+                    statusText(w.status) +
+                    (w.status === 'running' || w.status === 'queued' ? ' · 已进行 ' + fmtDurMs(Date.now() - Number(w.createdAt || 0)) : '') +
+                    ' · ' + w.id.slice(0, 14) +
                     (w.guidance ? ' · 人工指导 ' + w.guidance : '') +
                     (w.revisions ? ' · 修订 ' + w.revisions : '') +
                     (w.cost && w.cost.tokens ? ' · ' + w.cost.tokens + ' tok' : '') +
@@ -462,57 +575,6 @@ function TreeAndLanesInner({ C, h }) {
                             (w.lastStep.ok ? '' : ' 失败'))
                     : null,
                 ))),
-          detail
-            ? h('div', { style: { marginTop: 8, borderTop: '1px solid ' + C.border, paddingTop: 8 } },
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', marginBottom: 4 } },
-                  h('span', { style: { fontSize: 11.5, fontWeight: 600 } }, '详情 ' + detail.id.slice(0, 14)),
-                  h('span', { style: { fontSize: 10.5, color: C.dim, cursor: 'pointer' }, onClick: () => setDetail(null) }, '收起')),
-                detail.loading ? h('div', { style: { fontSize: 11, color: C.dim } }, '加载中…') : null,
-                detail.error ? h('div', { style: { fontSize: 11, color: C.bad } }, '加载失败：' + detail.error) : null,
-                detail.data
-                  ? h('div', null,
-                      h('div', { style: { fontSize: 10.5, color: C.dim, margin: '4px 0' } },
-                        '步骤 ' + (detail.data.summary ? detail.data.summary.steps : 0) +
-                        (detail.data.summary && detail.data.summary.toolFail ? '（失败 ' + detail.data.summary.toolFail + '）' : '') +
-                        ' · 产物 ' + (detail.data.summary ? detail.data.summary.artifacts : 0) +
-                        (detail.data.summary && detail.data.summary.durationMs ? ' · ' + Math.round(detail.data.summary.durationMs / 1000) + 's' : '')),
-                      detail.data.workitem && detail.data.workitem.sessionId
-                        ? h('div', {
-                            style: { fontSize: 10.5, color: C.accent, cursor: 'pointer', marginBottom: 4 },
-                            onClick: () => copyText(detail.data.workitem.sessionId),
-                          }, '会话 ' + String(detail.data.workitem.sessionId).replace(/^session-/, '').slice(0, 8) + '（点击复制）')
-                        : null,
-                      detail.data.workitem && detail.data.workitem.laneId
-                        ? h('div', { style: { fontSize: 10.5, color: C.dim, marginBottom: 2 } },
-                            '线 ' + (() => {
-                              const lane = laneById[detail.data.workitem.laneId]
-                              return lane ? (lane.label || String(lane.key || '').replace(/^session:/, '会话 ').replace(/^peer:/, '通道 ')) : detail.data.workitem.laneId
-                            })())
-                        : null,
-                      detail.data.workitem && detail.data.workitem.workspace
-                        ? h('div', { style: { fontSize: 10.5, color: C.dim, marginBottom: 2 } },
-                            '工作区 ' + detail.data.workitem.workspace)
-                        : null,
-                      detail.data.workitem && (detail.data.workitem.projectRoot || detail.data.workitem.scope)
-                        ? h('div', { style: { fontSize: 10.5, color: C.dim, marginBottom: 4 } },
-                            '项目 ' + (baseName(detail.data.workitem.projectRoot) || '—') +
-                            (detail.data.workitem.scope ? ' / ' + detail.data.workitem.scope : '') +
-                            '（' + (SOURCE_TEXT[detail.data.workitem.scopeSource] || detail.data.workitem.scopeSource || '—') +
-                            (detail.data.workitem.scopeConfidence ? ' ' + Math.round(detail.data.workitem.scopeConfidence * 100) + '%' : '') + '）')
-                        : null,
-                      (detail.data.steps || []).slice(-8).map((s, i) => h('div', {
-                        key: i,
-                        style: { fontSize: 10.5, color: s.ok ? C.dim : C.bad, marginBottom: 2 },
-                      }, (s.ok ? '✓ ' : '✗ ') + (s.tool || '?') + (s.durationMs !== null && s.durationMs !== undefined ? ' ' + s.durationMs + 'ms' : ''))),
-                      (detail.data.artifacts || []).length
-                        ? h('div', { style: { fontSize: 10.5, color: C.dim, marginTop: 4 } },
-                            '产物：' + detail.data.artifacts.map((a) => String(a.path).split(/[\\/]/).pop()).join('、'))
-                        : null,
-                      detail.data.summary && detail.data.summary.failure
-                        ? h('div', { style: { fontSize: 10.5, color: C.bad, marginTop: 4 } }, '失败原因：' + String(detail.data.summary.failure).slice(0, 120))
-                        : null)
-                  : null)
-            : null,
           data && data.lastError
             ? h('div', { style: { fontSize: 10.5, color: C.bad, marginTop: 4 } }, '最近错误：' + String(data.lastError).slice(0, 120))
             : null,
@@ -520,7 +582,7 @@ function TreeAndLanesInner({ C, h }) {
         : null,
       h('div', {
         onClick: () => setOpen((v) => !v),
-        title: '个人 Agent 秘书（只读）',
+        title: '个人 Agent 秘书面板',
         style: {
           display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer',
           background: C.bg, border: '1px solid ' + C.border, borderRadius: 999,
@@ -531,6 +593,7 @@ function TreeAndLanesInner({ C, h }) {
       dot(tone),
       h('span', null, '秘书'),
       h('span', { style: { color: C.dim } }, '在办 ' + nActive),
+      submitted.length > 0 ? h('span', { style: { color: '#c8a03c', fontWeight: 600 } }, '待验收 ' + submitted.length) : null,
       nNeeds > 0 ? h('span', { style: { color: C.warn, fontWeight: 600 } }, '需要人 ' + nNeeds) : null))
     }
 

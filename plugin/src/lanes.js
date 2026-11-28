@@ -127,6 +127,12 @@ export function setLaneSession(db, laneId, sessionId, permission = null) {
     .run(sessionId, permission, Date.now(), laneId)
 }
 
+/** 这个会话登记在哪些线上（一个会话最多一条线，查重/注销用）。 */
+export function lanesBySession(db, sessionId) {
+  if (!sessionId) return []
+  return db.prepare('SELECT * FROM lanes WHERE session_id = ?').all(String(sessionId)).map(toLane)
+}
+
 /** 占用线：同一时刻只允许一个任务（线内串行）。返回 false 表示线忙。 */
 export function claimLane(db, laneId, workitemId, now = Date.now()) {
   const lane = getLaneById(db, laneId)
