@@ -1,7 +1,7 @@
 // 工具治理 M1：申请 → 人工审批 → 按范围生效（once/lane/global），全程留痕。
 import { randomUUID } from 'node:crypto'
 
-export const TOOL_REQUEST_STATUS = ['pending', 'allowed', 'denied', 'forbidden', 'escalated', 'expired']
+export const TOOL_REQUEST_STATUS = ['pending', 'allowed', 'denied', 'forbidden', 'escalated', 'expired', 'revoked']
 export const TOOL_SCOPES = ['once', 'lane', 'global']
 
 // 黑名单：逃生口 / 改运行时 / 对外发消息 / 物理设备 / 再开子代理 —— 申请也不给
@@ -140,12 +140,46 @@ export function learnedToolGrant(db, { tool, laneId = null, ownerId = 'owner' } 
   ).get(ownerId, name, now)
   if (global) return { allow: true, source: 'global' }
   if (laneId) {
+    // 过期必查：line 授权原来不看 expires_at，24 小时后仍然生效
     const lane = db.prepare(
-      "SELECT 1 FROM tool_requests WHERE owner_id = ? AND tool = ? AND status = 'allowed' AND scope_granted = 'lane' AND lane_id = ? LIMIT 1",
-    ).get(ownerId, name, laneId)
+      "SELECT 1 FROM tool_requests WHERE owner_id = ? AND tool = ? AND status = 'allowed' AND scope_granted = 'lane' AND lane_id = ? AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
+    ).get(ownerId, name, laneId, now)
     if (lane) return { allow: true, source: 'lane' }
   }
   return null
+}
+
+/**
+ * 唯一授权判据：给定工具 + 当前任务/线，返回是否放行（以及来源）。
+ * 合并 once/lane/global 三种范围与过期判断，避免两套函数各查一半。
+ */
+export function toolGrant(db, { tool, workitemId = null, laneId = null, ownerId = 'owner', now = Date.now() } = {}) {
+  const name = String(tool || '')
+  if (!name) return { allow: false, source: null }
+  const rows = db.prepare(
+    "SELECT * FROM tool_requests WHERE owner_id = ? AND tool = ? AND status = 'allowed' AND (expires_at IS NULL OR expires_at > ?)",
+  ).all(ownerId, name, now)
+  for (const r of rows) {
+    if (r.scope_granted === 'global') return { allow: true, source: 'global', id: r.id }
+    if (r.scope_granted === 'lane' && laneId && r.lane_id === laneId) return { allow: true, source: 'lane', id: r.id }
+    if (r.scope_granted === 'once' && workitemId && r.workitem_id === workitemId) return { allow: true, source: 'once', id: r.id }
+  }
+  return { allow: false, source: null }
+}
+
+/** 收回授权（撤销）：把 allowed 的申请改成 revoked，立即失效；只按 id 或 (tool[,scope]) 收。 */
+export function revokeToolGrant(db, { id = null, tool = null, scope = null, ownerId = 'owner', now = Date.now() } = {}) {
+  if (id) {
+    const r = db.prepare("UPDATE tool_requests SET status = 'revoked', decided_by = 'owner', decided_at = ? WHERE id = ? AND owner_id = ? AND status = 'allowed'")
+      .run(now, String(id), ownerId)
+    return { ok: Number(r.changes || 0) > 0, id: String(id) }
+  }
+  const name = String(tool || '').trim()
+  if (!name) return { ok: false, reason: '要给 id 或 tool' }
+  const where = scope ? ' AND scope_granted = ?' : ''
+  const sql = "UPDATE tool_requests SET status = 'revoked', decided_by = 'owner', decided_at = ? WHERE owner_id = ? AND tool = ? AND status = 'allowed'" + where
+  const r = scope ? db.prepare(sql).run(now, ownerId, name, String(scope)) : db.prepare(sql).run(now, ownerId, name)
+  return { ok: Number(r.changes || 0) > 0, tool: name, scope: scope || null, revoked: Number(r.changes || 0) }
 }
 
 export function listToolRequests(db, { ownerId = 'owner', status = null, limit = 20 } = {}) {

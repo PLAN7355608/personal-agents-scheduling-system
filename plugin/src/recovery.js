@@ -14,6 +14,19 @@ function placeholders(types) {
 }
 
 /**
+ * running 且「最近事件活跃」早于 cutoff 的任务（无事件时按 updated_at 兜底）；看门狗超时判定用。
+ * 与 index.js 看门狗原内联 SQL 完全一致，抽出来只为可单测（活跃度按最近事件算，不只看 updated_at）。
+ */
+export function findTimedOutRunning(db, cutoff) {
+  return db.prepare(
+    `SELECT w.*, COALESCE((SELECT MAX(e.ts) FROM events e WHERE e.workitem_id = w.id), w.updated_at) AS last_active
+     FROM workitems w
+     WHERE w.status = 'running'
+       AND COALESCE((SELECT MAX(e.ts) FROM events e WHERE e.workitem_id = w.id), w.updated_at) < ?`,
+  ).all(cutoff)
+}
+
+/**
  * 派单后完全没有回音的任务：`agents.resume` 到一个已经死掉的旧会话时最常见——
  * prompt 被静默丢弃，任务永远停在 running，也没有任何 worker.tool 事件。
  * 判定要两个信号都缺席：账本里没有工人事件，且工人会话日志在派单后也没再写过。

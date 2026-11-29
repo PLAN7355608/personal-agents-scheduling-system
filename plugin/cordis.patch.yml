@@ -166,7 +166,6 @@
         relayPreset: "secretary-relay"
         workerPreset: "secretary-worker"
         ownerId: "owner"
-        maxWorkers: 2
         workerTimeoutSec: 900
         workerPermissionPreset: workspace-write
         workerApprovalPolicy: ask

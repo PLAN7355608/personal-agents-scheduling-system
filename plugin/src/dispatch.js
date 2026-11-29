@@ -201,7 +201,25 @@ export async function listModelCatalog(ctx) {
   return await rpcArgs(ctx, 'session', 'modelCatalog', {}, peer)
 }
 
-export async function dispatchWorker({ ctx, cfg, db, item, facts = [], memberTexts = [], personaBlock = '', inputFiles = [], lane = null, laneSessionId = null, laneContext = [], fileCandidates = [], cwd = null, log = () => {} }) {
+/** 正在派单的任务：防止同一单被两条路径（HTTP/看门狗水泵）同时派出去。 */
+const dispatching = new Set()
+
+export async function dispatchWorker(args) {
+  const { item, log = () => {} } = args
+  if (!item || !item.id) throw new Error('dispatchWorker: 缺少任务')
+  if (dispatching.has(item.id)) {
+    log('重复派单已忽略：' + item.id)
+    return null
+  }
+  dispatching.add(item.id)
+  try {
+    return await runDispatch(args)
+  } finally {
+    dispatching.delete(item.id)
+  }
+}
+
+async function runDispatch({ ctx, cfg, db, item, facts = [], memberTexts = [], personaBlock = '', inputFiles = [], lane = null, laneSessionId = null, laneContext = [], fileCandidates = [], cwd = null, log = () => {} }) {
   const connection = svc(ctx, 'connection')
   const agents = svc(ctx, 'agents')
   const approval = svc(ctx, 'approval')
@@ -404,3 +422,4 @@ export function servicesReady(ctx) {
 }
 
 export { describeError, svc }
+

@@ -33,3 +33,15 @@ test('recordUsage 写入并按任务查花费', () => {
   const c = costFor(db, 'wi_cost1')
   assert.equal(c.tokens, 1200)
 })
+
+test('costTotals 汇总 cache 读/写，tokensWithCache 含缓存', () => {
+  const db = openDb(':memory:')
+  recordUsage(db, { workitemId: 'wi_cache1', usage: { input: 100, output: 20, cacheRead: 80, cacheWrite: 5 }, costCny: 0 })
+  recordUsage(db, { workitemId: 'wi_cache2', usage: { input: 50, output: 10, cacheRead: 40 }, costCny: 0 })
+  const t = costTotals(db, { since: 0 })
+  assert.equal(t.tokens, 180)
+  assert.equal(t.cacheRead, 120)
+  assert.equal(t.cacheWrite, 5)
+  assert.equal(t.tokensWithCache, 305)
+  assert.equal(t.costCny, 0)
+})

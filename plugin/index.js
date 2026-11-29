@@ -26,7 +26,7 @@ import {
   armAfterTask, attachOccurrence, claimOccurrence, createSchedule, dueSchedules, getSchedule, listSchedules,
   removeSchedule, setScheduleStatus,
 } from './src/scheduler.js'
-import { findSilentDispatches, recoverOnStart } from './src/recovery.js'
+import { findSilentDispatches, findTimedOutRunning, recoverOnStart } from './src/recovery.js'
 import { decideDelivery, deliveryBudget } from './src/reporter.js'
 import { classifyTopic } from './src/topic.js'
 import { suggestions as divisionSuggestions, summarize as statsSummary } from './src/stats.js'
@@ -34,7 +34,9 @@ import { previewPrune, runPrune } from './src/prune.js'
 import { getPolicy, inbound as gatewayInbound, listPolicies } from './src/gateway.js'
 import { ack as outboxAck, enqueue as outboxEnqueue, listPending as outboxList, stats as outboxStats } from './src/outbox.js'
 import { agentSessionId, buildWorkerToolEvent, redactText, toolNameOf } from './src/worker-trace.js'
-import { normalizeWorkerPermission, relayDenialMessage, relayToolAllowed, workerDenialMessage, workerToolAllowed } from './src/guard.js'
+import { checkWorkerOwnership, resolveWorkerScope } from './src/worker-scope.js'
+import { normalizeWorkerPermission } from './src/guard.js'
+import { evaluateGuard, planDispatch } from './src/orchestration.js'
 import { resolveDbPath, resolveWorkspaceRoot } from './src/paths.js'
 import {
   adoptSession, claimLane, ensureLane, findLaneRef, focusFromText, getLaneById, laneContext as laneRecentContext, laneKeyFor, listLanes, setLaneMeta,
@@ -48,11 +50,11 @@ import { lastUserMessageAt, readSessionHeader, readSessionEvents, sessionAgeDays
 import { decideAdoptMode } from './src/adopt-policy.js'
 import { modelFromEvents, summarizeSeed, trimSeedEvents } from './src/seed.js'
 import { describeSessions } from './src/session-catalog.js'
+import { checkWorkspace, clampPermission } from './src/permission-policy.js'
 import { auditWorkerGuidance, sessionHasManualInput } from './src/session-audit.js'
 import { addRevision, countRevisions, latestRevision, scanRecentFiles } from './src/revisions.js'
 import { costFor, costTotals, estimateCost, extractUsage, recordUsage } from './src/cost.js'
-import { countPendingToolRequests, createToolRequest, decideToolRequest, escalateToolRequest, getToolRequest, hasToolGrant, learnedToolGrant, listToolRequests, toolRequestForbidden } from './src/tool-requests.js'
-import { protectedBoundaryReason } from './src/protected.js'
+import { countPendingToolRequests, createToolRequest, decideToolRequest, escalateToolRequest, getToolRequest, revokeToolGrant, toolGrant, hasToolGrant, learnedToolGrant, listToolRequests, toolRequestForbidden } from './src/tool-requests.js'
 import { pickDuplicate } from './src/dedupe.js'
 import { JUDGE_KIND, judgeToolDecision } from './src/judge.js'
 import { composeReply } from './src/language.js'
@@ -61,6 +63,7 @@ import { bigFiles, defaultRoots, dirMap, humanBytes, recentFiles } from './src/f
 import { buildBrief, buildReview, writeReport } from './src/briefing.js'
 import { applyArchive, proposeBig, scanArchive } from './src/archive.js'
 import { createHash, randomUUID } from 'node:crypto'
+import { httpAuthorized } from './src/http-auth.js'
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { buildWorkitemTrace } from './src/trace.js'
@@ -77,16 +80,22 @@ const DEFAULTS = {
   relayPreset: 'secretary-relay',
   workerPreset: 'secretary-worker',
   ownerId: 'owner',
-  maxWorkers: 2,
   workerTimeoutSec: 900,
   waitDefaultSec: 45,
   waitMaxSec: 120,
   httpToken: '',
+  // 向后兼容开关：true（默认）= 仍接受 ?token= query；false = 只认 x-secretary-token header。
+  // 收紧前先确认所有调用方（面板/外部脚本）已改走 header，否则会 401。
+  httpTokenAllowQuery: true,
   dispatchDelayMs: 4000,
   merge: { enabled: true, minConfidence: 0.7, maxMembers: 5 },
   reporter: { dailyL3Budget: 6, quietHours: [23, 8] },
   traceWorkerTools: true,
   workerPermissionPreset: 'workspace-write',
+  // 内核级权限上限：任何来源（工具/HTTP/定时）请求更高档都会被降级并记事件
+  maxWorkerPermission: 'workspace-write',
+  // 工作区白名单：空 = 只允许 workspaceRoot 及其子目录
+  allowedWorkspaces: [],
   workerApprovalPolicy: 'ask',
   guiNotify: { enabled: false },
   laneIdleTtlMs: 30 * 60 * 1000,
@@ -248,7 +257,7 @@ export function apply(ctx, config) {
           kind: 'task',
           intent: String(tpl.text),
           inputs: [],
-          permission: normalizeWorkerPermission(tpl.permission, cfg.workerPermissionPreset),
+          permission: clampPermission(normalizeWorkerPermission(tpl.permission, cfg.workerPermissionPreset), { max: cfg.maxWorkerPermission }).permission,
           laneId,
           workspace: tpl.workspace || cfg.workspaceRoot,
           origin: 'schedule',
@@ -456,25 +465,34 @@ export function apply(ctx, config) {
     state.lastError = describeError(err)
     log('派单失败 ' + fresh.id + '：' + state.lastError)
     try {
+      // 任务可能已经被（并发的/更快的）那一轮派单跑完了，别把 done 的活改回 blocked
+      const cur = getWorkItem(db, fresh.id)
+      if (!cur || !['intake', 'triaged', 'queued', 'running'].includes(cur.status)) {
+        log('派单失败但任务已结束（' + (cur && cur.status) + '），忽略：' + fresh.id)
+        return
+      }
       transition(db, fresh.id, ITEM_STATUS.BLOCKED, { reason: '派单失败：' + state.lastError, payload: { needsHuman: true } })
     } catch { /* ignore */ }
   }
 
-  /** 有线走线：线内串行（忙就排队），线间并行。 */
+  /** 有线走线：线内串行（忙就排队），线间并行。决策在 planDispatch（src/orchestration.js 纯函数，可单测）。 */
   function dispatchOrQueue(fresh) {
     // 资源准入：并发已满就先排队，等 watchdog 重新拉起（不丢任务、不打死机器）
+    let adm = null
     try {
-      const adm = decideAdmission({ plan: state.plan, running: runningWorkerCount() })
-      if (!adm.allow) { log('排队等资源：' + fresh.id + '（' + adm.reason + '）'); return }
+      adm = decideAdmission({ plan: state.plan, running: runningWorkerCount() })
     } catch { /* 资源探测失败不拦派单 */ }
-    if (!fresh.laneId) { legacyDispatch(fresh); return }
     let lane = null
-    try { lane = getLaneById(db, fresh.laneId) } catch { lane = null }
-    if (!lane) { legacyDispatch(fresh); return }
-    if (lane.currentWorkitemId && lane.currentWorkitemId !== fresh.id) {
-      log('排队等线：' + fresh.id + '（线 ' + lane.id + ' 在跑 ' + lane.currentWorkitemId + '）')
+    if (fresh.laneId) {
+      try { lane = getLaneById(db, fresh.laneId) } catch { lane = null }
+    }
+    const plan = planDispatch({ admission: adm, item: fresh, lane })
+    if (plan.action === 'queue') {
+      if (plan.reason === 'resource') log('排队等资源：' + fresh.id + '（' + plan.detail + '）')
+      else log('排队等线：' + fresh.id + '（线 ' + plan.laneId + ' 在跑 ' + plan.currentWorkitemId + '）')
       return
     }
+    if (plan.mode === 'legacy') { legacyDispatch(fresh); return }
     if (!claimLane(db, lane.id, fresh.id)) {
       log('排队等线（占用失败）：' + fresh.id)
       return
@@ -861,7 +879,11 @@ export function apply(ctx, config) {
       // 工作区：显式指定优先，否则内核默认；不存在/不允许直接拒绝
       const ws = resolveTaskWorkspace(args?.workspace, cfg)
       if (ws.error) return { ok: false, message: ws.error }
+      const wsCheck = checkWorkspace(ws.cwd, { allowedWorkspaces: cfg.allowedWorkspaces || [], workspaceRoot: cfg.workspaceRoot })
+      if (!wsCheck.ok) return { ok: false, message: wsCheck.reason }
       let cwd = ws.cwd
+      // 权限上限：任何来源（工具/HTTP/定时）请求更高档都降到 maxWorkerPermission
+      const perm = clampPermission(normalizeWorkerPermission(args?.permission, cfg.workerPermissionPreset), { max: cfg.maxWorkerPermission })
 
       // 拆子任务：parent 必须是同一条线上的一级任务（只允许一层，避免任务树失控）
       const laneRefRaw = String(args?.lane || '').trim()
@@ -992,7 +1014,7 @@ export function apply(ctx, config) {
         kind: 'task',
         intent: text,
         inputs: parseFiles(args?.files),
-        permission: normalizeWorkerPermission(args?.permission, cfg.workerPermissionPreset),
+        permission: perm.permission,
         laneId: lane ? lane.id : null,
         workspace: cwd,
         origin: 'relay',
@@ -1008,6 +1030,11 @@ export function apply(ctx, config) {
         sourceSessionId,
         notify: args?.notify === true ? true : false,
       })
+      if (perm.downgraded) {
+        try {
+          appendEvent(db, { type: EVENT_TYPE.PERMISSION_DOWNGRADED, ownerId: cfg.ownerId, workitemId: item.id, actor: ACTOR.KERNEL, payload: { from: perm.from, to: perm.permission, ceiling: perm.ceiling } })
+        } catch { /* 记事件失败不影响建单 */ }
+      }
       transition(db, item.id, ITEM_STATUS.TRIAGED, { reason: 'rule: intent=task' })
       transition(db, item.id, ITEM_STATUS.QUEUED, { reason: 'route: default' })
 
@@ -1325,15 +1352,30 @@ export function apply(ctx, config) {
 
   // ---- 工具治理 M1：申请 / 查看 / 决定 ----
   function workerScopeOf(exec) {
-    try {
-      const sid = agentSessionId(exec)
-      if (!sid) return { sessionId: null, workitemId: null, laneId: null }
-      const row = db.prepare("SELECT workitem_id FROM sessions WHERE id = ? AND role = 'worker' ORDER BY rowid DESC LIMIT 1").get(sid)
-      const w = row && row.workitem_id ? getWorkItem(db, row.workitem_id) : null
-      return { sessionId: sid, workitemId: row ? row.workitem_id : null, laneId: w ? w.laneId : null }
-    } catch {
-      return { sessionId: null, workitemId: null, laneId: null }
+    return resolveWorkerScope(db, agentSessionId(exec))
+  }
+
+  // work_finish / work_fail 的会话归属校验：worker 只能结自己绑定的任务；
+  // 不一致时写一条 error 事件并返回 ok:false（不关会话、不改任何状态）。
+  function requireOwnership(exec, id, toolName) {
+    const scope = workerScopeOf(exec)
+    const own = checkWorkerOwnership(scope, id)
+    if (!own.ok) {
+      try {
+        appendEvent(db, {
+          type: EVENT_TYPE.ERROR,
+          ownerId: cfg.ownerId,
+          workitemId: id,
+          sessionId: scope.sessionId || null,
+          actor: ACTOR.WORKER,
+          payload: { tool: toolName, reason: own.reason, boundWorkitemId: scope.workitemId || null },
+        })
+      } catch (err) {
+        log('写归属校验 error 事件失败：' + describeError(err))
+      }
+      return { ok: false, message: own.reason }
     }
+    return { ok: true }
   }
 
   ctx.tools.register(defineTool({
@@ -1355,17 +1397,14 @@ export function apply(ctx, config) {
       if (toolRequestForbidden(tool)) {
         return { ok: false, forbidden: true, message: '这个工具不允许申请（黑名单）：' + tool + '。换别的办法，或调 secretary_work_fail 说明原因。' }
       }
-      // M3 策略学习：这条线/全局以前批准过就自动放行
-      if (cfg.learnToolPolicies !== false) {
-        const learned = learnedToolGrant(db, { tool, laneId: where.laneId, ownerId: cfg.ownerId })
-        if (learned) {
-          return { ok: true, status: 'allowed', decided_by: 'learned', scope: learned.source, message: '这条线/全局以前批准过 ' + tool + '，自动放行（策略学习）。' }
-        }
-      }
-      // 已有授权（同任务 once / 同线 lane / 全局）就直接返回，避免工人反复申请空转
+      // 统一授权判据：once/lane/global 三种范围 + 过期 + 已撤销，一处判完
       try {
-        if (hasToolGrant(db, { tool, workitemId: where.workitemId, laneId: where.laneId })) {
-          return { ok: true, status: 'allowed', decided_by: 'existing', message: '这个任务/这条线已经有 ' + tool + ' 的授权，可以直接用，不要再重复申请。' }
+        const grant = toolGrant(db, { tool, workitemId: where.workitemId, laneId: where.laneId, ownerId: cfg.ownerId })
+        if (grant.allow) {
+          return {
+            ok: true, status: 'allowed', decided_by: grant.source === 'once' ? 'existing' : 'learned', scope: grant.source,
+            message: '这个任务/这条线已经有 ' + tool + ' 的授权（' + grant.source + '），可以直接用，不要再重复申请。',
+          }
         }
       } catch { /* ignore */ }
       let req = null
@@ -1491,6 +1530,33 @@ export function apply(ctx, config) {
   }))
 
   ctx.tools.register(defineTool({
+    name: 'secretary_revoke_tool',
+    description:
+      '收回一个已经批准的工具授权（只主人用）。按申请 id 收，或按 tool（可加 scope）批量收；收完立即失效，工人再申请会回到 pending。',
+    parameters: {
+      request_id: { type: 'string', description: '要收回的申请 id（更精确）' },
+      tool: { type: 'string', description: '按工具名收回，如 printer_print' },
+      scope: { type: 'string', description: '可选：只收某个范围 once | lane | global' },
+    },
+    output: JSON_OUTPUT,
+    async execute(args) {
+      const id = String(args?.request_id || '').trim()
+      const tool = String(args?.tool || '').trim()
+      if (!id && !tool) return { ok: false, message: '要给 request_id 或 tool' }
+      try {
+        const r = revokeToolGrant(db, { id: id || null, tool: tool || null, scope: args?.scope ? String(args.scope) : null, ownerId: cfg.ownerId })
+        if (!r.ok) return { ok: false, message: '没有可收回的授权（' + (id || tool) + '）' }
+        try {
+          appendEvent(db, { type: EVENT_TYPE.TOOL_GRANT_REVOKED, ownerId: cfg.ownerId, actor: ACTOR.OWNER, payload: { ...r } })
+        } catch { /* 记事件失败不影响收回 */ }
+        return { ok: true, ...r, message: '已收回授权：' + (id || tool) + '，工人再申请会回到 pending。' }
+      } catch (err) {
+        return { ok: false, message: '收回失败：' + describeError(err) }
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
     name: 'secretary_wait',
     description:
       '等一个任务跑完：轮询到 done/failed/blocked 就返回结果；超时返回当前状态（任务不会因此取消）。',
@@ -1565,11 +1631,12 @@ export function apply(ctx, config) {
       },
     },
     output: JSON_OUTPUT,
-    async execute(args) {
+    async execute(args, exec) {
       const id = String(args?.workitem_id || '').trim()
       if (!id) return { ok: false, message: 'workitem_id 不能为空' }
+      const own = requireOwnership(exec, id, 'secretary_work_finish')
+      if (!own.ok) return own
       try {
-        closeWorkerSessions(id)
         const arts = String(args?.artifacts || '').split('\n').map((s) => s.trim()).filter(Boolean)
         const evidence = parseEvidenceLines(args?.evidence)
         const mode = effectiveReviewMode(getWorkItem(db, id))
@@ -1583,6 +1650,7 @@ export function apply(ctx, config) {
           reviewMode: mode,
         })
         if (!submitted.submitted) return { ok: false, message: submitted.reason || '提交被拒绝' }
+        closeWorkerSessions(id)
         let item = submitted.item
 
         // auto/model：提交后立刻让验收员核对；验收器不可用就留在 submitted 等主人，绝不自动通过
@@ -1632,12 +1700,14 @@ export function apply(ctx, config) {
       reason: { type: 'string', required: true, description: '失败原因（一句话）' },
     },
     output: JSON_OUTPUT,
-    async execute(args) {
+    async execute(args, exec) {
       const id = String(args?.workitem_id || '').trim()
       if (!id) return { ok: false, message: 'workitem_id 不能为空' }
+      const own = requireOwnership(exec, id, 'secretary_work_fail')
+      if (!own.ok) return own
       try {
-        closeWorkerSessions(id)
         const item = failWorkItem(db, id, { reason: String(args?.reason || 'worker failed') })
+        closeWorkerSessions(id)
         await notifyDelivery(item, 'failed')
         laneReleaseAndPump(item.laneId)
         backfillLane(item)
@@ -2462,34 +2532,17 @@ export function apply(ctx, config) {
     },
   }))
 
-  // 只读 HTTP 的鉴权：
-  // - 配了 token：所有请求都要 token（header 或 query）
-  // - 没配 token：只放行本机 loopback；且**写操作**必须没有 Origin 头（浏览器跨站/同站 fetch 都会带 Origin，
-  //   挡住 no-cors 打 localhost 的 CSRF；curl/脚本不带 Origin，不受影响）
-  function isLoopback(req) {
-    const ip = String((req && req.socket && req.socket.remoteAddress) || '')
-    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1'
-  }
+  // 只读 HTTP 的鉴权（实现在 src/http-auth.js，token 用 timingSafeEqual 比）：
+  // - 配了 token：header x-secretary-token 或（httpTokenAllowQuery=true 时）query ?token= 命中即放行
+  // - 没配 token：只放行本机 loopback；写操作要求同源 Origin（防 CSRF）
   function authorized(req, url, method = 'GET') {
-    if (cfg.httpToken) {
-      const header = String((req.headers && req.headers['x-secretary-token']) || '')
-      const query = String(url.searchParams.get('token') || '')
-      return header === cfg.httpToken || query === cfg.httpToken
-    }
-    if (!isLoopback(req)) return false
-    const m = String(method || 'GET').toUpperCase()
-    if (m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS') {
-      // 写操作：允许「同源」fetch（面板按钮），拒绝外站 Origin（防 CSRF）
-      const origin = String((req.headers && req.headers.origin) || '')
-      if (origin) {
-        const host = String((req.headers && req.headers.host) || '')
-        try {
-          const o = new URL(origin)
-          if (!host || o.host !== host) return false
-        } catch { return false }
-      }
-    }
-    return true
+    return httpAuthorized({
+      token: cfg.httpToken,
+      allowQueryToken: cfg.httpTokenAllowQuery !== false,
+      req,
+      url,
+      method,
+    })
   }
 
   // ---------------- 只读 HTTP ----------------
@@ -2522,122 +2575,110 @@ export function apply(ctx, config) {
     try { return outboxStats(db) } catch (err) { return { error: describeError(err) } }
   }
 
-  // Relay 工具白名单守卫：Relay 会话只能调「传话/建任务/交付」类工具，重活一律拒绝
+  // 工具守卫（工人五类检查 + Relay 白名单）：判定逻辑全部在 evaluateGuard（src/orchestration.js 纯函数，可单测）；
+  // 这个回调只做 I/O（读库/写租约/建申请/审计事件）与日志。异常时放行（fail-open），与抽取前行为一致。
   ctx.effect(() => {
     const dispose = ctx.tools.guard((exec) => {
       try {
         const name = toolNameOf(exec)
-        // 工人：只放行干活类工具（挡浏览器逃生口/IM/打印/插件管理）
         const sid = agentSessionId(exec)
+        const rawArgs = exec?.arguments ?? exec?.args ?? exec?.input
+        let worker = null
+        let row = null
+        let w = null
+        let delCommand = ''
         if (sid) {
-          const row = db.prepare("SELECT workitem_id FROM sessions WHERE id = ? AND role = 'worker' ORDER BY rowid DESC LIMIT 1").get(sid)
+          row = db.prepare("SELECT workitem_id FROM sessions WHERE id = ? AND role = 'worker' ORDER BY rowid DESC LIMIT 1").get(sid)
           if (row) {
-            const w = row.workitem_id ? getWorkItem(db, row.workitem_id) : null
+            w = row.workitem_id ? getWorkItem(db, row.workitem_id) : null
             const laneId = w ? w.laneId : null
+            const status = w ? w.status : null
             // 任务已取消/结束：工人默认必须停手；但主人在会话里手动接管（批注、改稿）时放行
-            if (w && (w.status === 'cancelled' || w.status === 'merged' || w.status === 'blocked' || w.status === 'done' || w.status === 'failed')) {
-              if (!manualTakeover(sid, w)) {
-                log('工人调用被拦（任务已结束 ' + w.status + '）：' + name)
-                return '这个任务已经是 ' + w.status + ' 状态，立即停止，不要再调用任何工具，也不要继续修改系统或文件。'
-              }
-            }
+            const ended = !!status && ['cancelled', 'merged', 'blocked', 'done', 'failed'].includes(status)
             // 文件写租约：同路径同时只允许一个任务写（读不限）
+            let leaseConflict = null
             try {
               if ((name === 'write' || name === 'edit') && row.workitem_id) {
-                const leaseArgs = exec?.arguments ?? exec?.args ?? exec?.input
-                const target = leaseArgs && typeof leaseArgs === 'object' ? (leaseArgs.file_path || leaseArgs.path) : null
+                const target = rawArgs && typeof rawArgs === 'object' ? (rawArgs.file_path || rawArgs.path) : null
                 if (target) {
                   const lease = acquireLease(db, { path: target, workitemId: row.workitem_id })
-                  if (!lease.ok) {
-                    log('文件租约冲突：' + target + ' 被 ' + lease.holder + ' 占用')
-                    return '这个文件正被另一个任务（' + lease.holder + '）写入：' + target + '。等它完成或换文件，不要强行覆盖。'
-                  }
+                  if (!lease.ok) leaseConflict = { holder: lease.holder, target }
                 }
               }
             } catch { /* 租约失败不阻塞 */ }
-            // 系统保护边界：写系统目录 / 提权命令，必须走工具申请，不许工人悄悄改
-            try {
-              const rawArgs0 = exec?.arguments ?? exec?.args ?? exec?.input
-              const boundary = protectedBoundaryReason(name, rawArgs0)
-              if (boundary && !hasToolGrant(db, { tool: name, workitemId: row.workitem_id, laneId })) {
-                log('工人触碰系统边界被拦：' + name + ' ' + boundary.detail)
-                return '这个操作触碰系统保护边界（' + boundary.detail + '）：工人不允许直接改系统目录/提权。' +
-                  '如果任务确实需要，先调 secretary_request_tool(tool="' + name + '", reason="需要修改系统配置") 申请，由主人单独批准。'
-              }
-            } catch { /* 检查失败不阻塞正常任务 */ }
-            if (!workerToolAllowed(name) && !hasToolGrant(db, { tool: name, workitemId: row.workitem_id, laneId })) {
-              log('工人越权调用被拦：' + name + '（' + sid + '）')
-              return workerDenialMessage(name) + ' 需要的话先调 secretary_request_tool 申请。'
-            }
-            // 删除护栏：bash/pwsh 里的删除命令，限制范围 + 规模 + 审计
+            // 删除护栏：bash/pwsh 里的删除命令，限制范围 + 规模；判定（deny/escalate/allow）在 evaluateGuard
+            let deletion = null
             if (name === 'bash' || name === 'pwsh') {
-              const rawArgs = exec?.arguments ?? exec?.args ?? exec?.input
-              const command = typeof rawArgs === 'string' ? rawArgs : String((rawArgs && (rawArgs.command || rawArgs.script)) || '')
+              delCommand = typeof rawArgs === 'string' ? rawArgs : String((rawArgs && (rawArgs.command || rawArgs.script)) || '')
               const workdir = rawArgs && typeof rawArgs === 'object' && rawArgs.workdir ? String(rawArgs.workdir) : ''
-              const analysis = analyzeDeletionCommand(command, {
+              deletion = analyzeDeletionCommand(delCommand, {
                 workspaceRoot: cfg.workspaceRoot,
                 searchDirs: cfg.searchDirs || [],
                 workdir,
                 maxFilesAuto: (cfg.deletionGuard && cfg.deletionGuard.maxFilesAuto) || 50,
               })
-              if (analysis.kind === 'delete') {
-                const w = row.workitem_id ? getWorkItem(db, row.workitem_id) : null
-                if (analysis.action === 'deny') {
-                  log('删除拦截：' + analysis.reason)
-                  return '删除被拒绝：' + analysis.reason + '。把要删的清单先发给主人确认，或改到工作区内。'
-                }
-                if (analysis.action === 'escalate') {
-                  try {
-                    const req = createToolRequest(db, {
-                      ownerId: cfg.ownerId,
-                      laneId: w ? w.laneId : null,
-                      workitemId: row.workitem_id,
-                      sessionId: sid,
-                      tool: 'file.delete',
-                      reason: analysis.reason + (analysis.targets && analysis.targets.length ? '：' + analysis.targets.slice(0, 5).join('、') : ''),
-                      wantScope: 'once',
-                    })
-                    log('删除转审批：' + req.id)
-                    return '这次删除需要主人确认（已提交申请 request_id=' + req.id + '）：' + analysis.reason + '。等批准后再试，先做别的。'
-                  } catch (err) {
-                    return '这次删除需要主人确认：' + analysis.reason
-                  }
-                }
-                appendEvent(db, {
-                  type: EVENT_TYPE.FILE_DELETED,
-                  ownerId: cfg.ownerId,
-                  workitemId: row.workitem_id,
-                  sessionId: sid,
-                  channel: w ? w.sourceChannel : null,
-                  actor: 'worker',
-                  payload: {
-                    targets: (analysis.targets || []).slice(0, 20),
-                    count: analysis.count || 0,
-                    bytes: analysis.bytes || 0,
-                    command: redactText(command, 160),
-                  },
-                })
-                log('删除放行：count=' + (analysis.count || 0) + ' bytes=' + (analysis.bytes || 0))
-              }
+            }
+            worker = {
+              status,
+              takeover: ended ? manualTakeover(sid, w) : false,
+              leaseConflict,
+              hasGrant: hasToolGrant(db, { tool: name, workitemId: row.workitem_id, laneId }),
+              deletion,
             }
           }
         }
-            // 视频类工具参数纠错：size 与 resolution/aspect_ratio 同时传会报协议冲突
-            if (name === 'generate_video') {
-              const rawVideoArgs = exec?.arguments ?? exec?.args ?? exec?.input
-              const va = rawVideoArgs && typeof rawVideoArgs === 'object' ? rawVideoArgs : {}
-              if (va.size && (va.resolution || va.aspect_ratio)) {
-                return 'generate_video 参数冲突：size 不能和 resolution / aspect_ratio 同时传。只传 size（如 "1280*720"）+ duration（如 5），其余参数省略。'
-              }
-            }
-        // Relay：只放行传话/交付类工具
         const ap = svc(ctx, 'agentPresets')
         const sess = exec && exec.agent && exec.agent.session
         const preset = ap && sess && typeof ap.presetForSession === 'function' ? ap.presetForSession(sess) : null
-        if (preset !== cfg.relayPreset) return undefined
-        if (relayToolAllowed(name)) return undefined
-        log('Relay 越权调用被拦：' + name)
-        return relayDenialMessage(name)
+        const decision = evaluateGuard({ toolName: name, args: rawArgs, worker, isRelay: preset === cfg.relayPreset })
+
+        if (decision.verdict === 'block') {
+          switch (decision.category) {
+            case 'stop': log('工人调用被拦（任务已结束 ' + decision.status + '）：' + name); break
+            case 'lease': log('文件租约冲突：' + decision.target + ' 被 ' + decision.holder + ' 占用'); break
+            case 'boundary': log('工人触碰系统边界被拦：' + name + ' ' + decision.detail); break
+            case 'allowlist': log('工人越权调用被拦：' + name + '（' + sid + '）'); break
+            case 'delete-deny': log('删除拦截：' + decision.reason); break
+            case 'relay': log('Relay 越权调用被拦：' + name); break
+            default: break
+          }
+          return decision.message
+        }
+        if (decision.verdict === 'escalate') {
+          try {
+            const req = createToolRequest(db, {
+              ownerId: cfg.ownerId,
+              laneId: w ? w.laneId : null,
+              workitemId: row.workitem_id,
+              sessionId: sid,
+              tool: 'file.delete',
+              reason: decision.reason + (decision.targets && decision.targets.length ? '：' + decision.targets.slice(0, 5).join('、') : ''),
+              wantScope: 'once',
+            })
+            log('删除转审批：' + req.id)
+            return '这次删除需要主人确认（已提交申请 request_id=' + req.id + '）：' + decision.reason + '。等批准后再试，先做别的。'
+          } catch (err) {
+            return '这次删除需要主人确认：' + decision.reason
+          }
+        }
+        if (decision.audit) {
+          appendEvent(db, {
+            type: EVENT_TYPE.FILE_DELETED,
+            ownerId: cfg.ownerId,
+            workitemId: row.workitem_id,
+            sessionId: sid,
+            channel: w ? w.sourceChannel : null,
+            actor: 'worker',
+            payload: {
+              targets: decision.audit.targets.slice(0, 20),
+              count: decision.audit.count,
+              bytes: decision.audit.bytes,
+              command: redactText(delCommand, 160),
+            },
+          })
+          log('删除放行：count=' + decision.audit.count + ' bytes=' + decision.audit.bytes)
+        }
+        return undefined
       } catch {
         return undefined
       }
@@ -2721,7 +2762,10 @@ export function apply(ctx, config) {
               if (body.model && !parseModelRef(body.model)) return send(res, 400, { ok: false, error: 'model 格式应为 provider/model' })
               const ws = resolveTaskWorkspace(body.workspace, cfg)
               if (ws.error) return send(res, 400, { ok: false, error: ws.error })
+              const wsCheck = checkWorkspace(ws.cwd, { allowedWorkspaces: cfg.allowedWorkspaces || [], workspaceRoot: cfg.workspaceRoot })
+              if (!wsCheck.ok) return send(res, 400, { ok: false, error: wsCheck.reason })
               let cwd = ws.cwd
+              const perm = clampPermission(normalizeWorkerPermission(body.permission, cfg.workerPermissionPreset), { max: cfg.maxWorkerPermission })
               // 显式接续某条线：lane_xxx 或上一单 wi_xxx
               let lane = null
               let laneSource = 'auto'
@@ -2779,7 +2823,7 @@ export function apply(ctx, config) {
                 kind: 'task',
                 intent: text,
                 inputs: Array.isArray(body.files) ? body.files.map((p) => ({ path: String(p) })) : [],
-                permission: normalizeWorkerPermission(body.permission, cfg.workerPermissionPreset),
+                permission: perm.permission,
                 laneId: lane ? lane.id : null,
                 workspace: cwd,
                 origin: 'http',
@@ -2790,6 +2834,11 @@ export function apply(ctx, config) {
                 topic: body.topic ? String(body.topic) : classifyTopic(text),
                 model: body.model ? String(body.model) : null,
               })
+              if (perm.downgraded) {
+                try {
+                  appendEvent(db, { type: EVENT_TYPE.PERMISSION_DOWNGRADED, ownerId: cfg.ownerId, workitemId: item.id, actor: ACTOR.KERNEL, payload: { from: perm.from, to: perm.permission, ceiling: perm.ceiling, via: 'http' } })
+                } catch { /* ignore */ }
+              }
               transition(db, item.id, ITEM_STATUS.TRIAGED, { reason: 'http: task' })
               transition(db, item.id, ITEM_STATUS.QUEUED, { reason: 'route: default' })
               scheduleDispatch(getWorkItem(db, item.id))
@@ -3236,12 +3285,8 @@ export function apply(ctx, config) {
       try {
         const cutoff = Date.now() - timeoutMs
         // 活跃度按「任务最近事件」算，不只看 updated_at：工人一直在调工具/跑命令就不该被判超时。
-        const rows = db.prepare(
-          `SELECT w.*, COALESCE((SELECT MAX(e.ts) FROM events e WHERE e.workitem_id = w.id), w.updated_at) AS last_active
-           FROM workitems w
-           WHERE w.status = 'running'
-             AND COALESCE((SELECT MAX(e.ts) FROM events e WHERE e.workitem_id = w.id), w.updated_at) < ?`,
-        ).all(cutoff)
+        // 查询抽到 src/recovery.js 的 findTimedOutRunning（SQL 原样，可单测）。
+        const rows = findTimedOutRunning(db, cutoff)
         for (const row of rows) {
           transition(db, row.id, ITEM_STATUS.BLOCKED, {
             reason: 'worker 超时（超过 ' + Math.round(timeoutMs / 60000) + ' 分钟无进展）',
@@ -3360,6 +3405,12 @@ export function apply(ctx, config) {
 }
 
 export { DELIVERY_LEVEL }
+
+
+
+
+
+
 
 
 

@@ -14,6 +14,47 @@ window.__ModuleLoader__.load({
     const PATH = '/secretary/v1/panel'
     const POLL_MS = 5000
 
+    // token 只从 localStorage / cookie 读，绝不拼进 URL query（query 会进访问日志和浏览器历史）。
+    // 读不到就发空 header——服务端没配 token 时同源 loopback 本来就能用，不受影响。
+    function getToken() {
+      try {
+        const ls = window.localStorage
+        for (const k of ['secretary.token', 'secretary_token', 'pass.token', 'dsh.secretary.token']) {
+          const v = ls && ls.getItem(k)
+          if (v) return String(v)
+        }
+      } catch { /* ignore */ }
+      try {
+        for (const c of String(document.cookie || '').split(';')) {
+          const i = c.indexOf('=')
+          if (i < 0) continue
+          const name = c.slice(0, i).trim()
+          if (name === 'secretary_token' || name === 'pass_token' || name === 'dsh_secretary_token') {
+            return decodeURIComponent(c.slice(i + 1).trim())
+          }
+        }
+      } catch { /* ignore */ }
+      return ''
+    }
+    function authHeaders(extra) {
+      const h = { accept: 'application/json' }
+      const t = getToken()
+      if (t) h['x-secretary-token'] = t
+      return Object.assign(h, extra || {})
+    }
+
+    // 今日/本月花费一行：token 数含 cache 读/写；金额没配单价（0）时显示「未计价」
+    function costText(label, c) {
+      const tok = c && c.tokensWithCache != null
+        ? Number(c.tokensWithCache)
+        : Number((c && c.tokens) || 0) + Number((c && c.cacheRead) || 0) + Number((c && c.cacheWrite) || 0)
+      const cache = (Number((c && c.cacheRead) || 0) + Number((c && c.cacheWrite) || 0)) > 0
+        ? '（含缓存读 ' + Number(c.cacheRead || 0) + '/写 ' + Number(c.cacheWrite || 0) + '）'
+        : ''
+      const price = Number((c && c.costCny) || 0) > 0 ? '/¥' + Number(c.costCny).toFixed(2) : '/未计价'
+      return label + ' ' + tok + ' tok' + cache + price
+    }
+
     const C = {
       bg: 'rgba(18,20,26,0.94)',
       card: 'rgba(26,29,37,0.97)',
@@ -60,7 +101,7 @@ window.__ModuleLoader__.load({
         let alive = true
         const tickFn = async () => {
           try {
-            const res = await fetch(PATH, { headers: { accept: 'application/json' } })
+            const res = await fetch(PATH, { headers: authHeaders() })
             if (!res.ok) throw new Error('HTTP ' + res.status)
             const json = await res.json()
             if (!alive) return
@@ -118,11 +159,11 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
   React.useEffect(() => {
     if (!view) return
     let alive = true
-    fetch('/secretary/v1/tree?limit=200', { headers: { accept: 'application/json' } })
+    fetch('/secretary/v1/tree?limit=200', { headers: authHeaders() })
       .then((r) => r.json())
       .then((j) => { if (alive) { setData(j); setErr('') } })
       .catch((e) => { if (alive) setErr(String((e && e.message) || e)) })
-    fetch('/secretary/v1/board?limit=40', { headers: { accept: 'application/json' } })
+    fetch('/secretary/v1/board?limit=40', { headers: authHeaders() })
       .then((r) => r.json())
       .then((j) => { if (alive) setBoard(j) })
       .catch(() => { /* 黑板读不到不影响其他视图 */ })
@@ -288,8 +329,8 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
       for (const l of lanes) laneById[l.id] = l
       const activeLanes = lanes.filter((l) => l.status === 'active').length
       const toolReqs = (data && data.toolRequests) || { pending: 0, items: [] }
-      const costToday = (data && data.costToday) || { tokens: 0, costCny: 0 }
-      const costMonth = (data && data.costMonth) || { tokens: 0, costCny: 0 }
+      const costToday = (data && data.costToday) || { tokens: 0, tokensWithCache: 0, cacheRead: 0, cacheWrite: 0, costCny: 0 }
+      const costMonth = (data && data.costMonth) || { tokens: 0, tokensWithCache: 0, cacheRead: 0, cacheWrite: 0, costCny: 0 }
       const httpResults = (data && data.httpResults) || []
       const needs = active.filter((w) => w.needsHuman)
       const submitted = active.filter((w) => w.status === 'submitted')
@@ -301,7 +342,7 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
         if (detail && detail.id === id) { setDetail(null); return }
         setDetail({ id, loading: true })
         try {
-          const res = await fetch('/secretary/v1/workitems/' + encodeURIComponent(id) + '/trace', { headers: { accept: 'application/json' } })
+          const res = await fetch('/secretary/v1/workitems/' + encodeURIComponent(id) + '/trace', { headers: authHeaders() })
           if (!res.ok) throw new Error('HTTP ' + res.status)
           setDetail({ id, data: await res.json() })
         } catch (e) {
@@ -314,7 +355,7 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
         try {
           const res = await fetch('/secretary/v1/tool-requests/decide', {
             method: 'POST',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            headers: authHeaders({ 'content-type': 'application/json' }),
             body: JSON.stringify({ id, approve, scope: 'once' }),
           })
           if (!res.ok) throw new Error('HTTP ' + res.status)
@@ -408,8 +449,8 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
             '在办 ' + nActive + ' · 干活线 ' + activeLanes + ' · 需要人 ' + nNeeds + ' · 完成 ' + (counts.done || 0) +
             ' · 失败 ' + (counts.failed || 0) + ' · 卡住 ' + (counts.blocked || 0)),
           h('div', { style: { fontSize: 10.5, color: (data && data.system && data.system.overloaded) ? C.warn : C.dim, marginBottom: 6 } },
-            '今日 ' + costToday.tokens + ' tok' + (costToday.costCny > 0 ? '/¥' + Number(costToday.costCny).toFixed(2) : '') +
-            ' ｜ 本月 ' + costMonth.tokens + ' tok' +
+            costText('今日', costToday) +
+            ' ｜ ' + costText('本月', costMonth) +
             (data && data.system
               ? ' ｜ 内存 ' + (data.system.memUsedPercent == null ? '—' : data.system.memUsedPercent + '%') +
                 ' · 工人 ' + (data.workers || 0) + '/' + (data.system.concurrency == null ? '?' : data.system.concurrency) +

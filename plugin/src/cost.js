@@ -53,11 +53,26 @@ export function recordUsage(db, { workitemId, sessionId = null, usage, costCny =
 export function costTotals(db, { since = 0 } = {}) {
   try {
     const row = db.prepare(
-      'SELECT COALESCE(SUM(input_tokens),0) AS i, COALESCE(SUM(output_tokens),0) AS o, COALESCE(SUM(cost_cny),0) AS c FROM cost_usage WHERE updated_at >= ?',
+      'SELECT COALESCE(SUM(input_tokens),0) AS i, COALESCE(SUM(output_tokens),0) AS o, ' +
+      'COALESCE(SUM(cache_read),0) AS cr, COALESCE(SUM(cache_write),0) AS cw, COALESCE(SUM(cost_cny),0) AS c ' +
+      'FROM cost_usage WHERE updated_at >= ?',
     ).get(since)
-    return { input: Number(row.i || 0), output: Number(row.o || 0), costCny: Number(row.c || 0), tokens: Number(row.i || 0) + Number(row.o || 0) }
+    const input = Number(row.i || 0)
+    const output = Number(row.o || 0)
+    const cacheRead = Number(row.cr || 0)
+    const cacheWrite = Number(row.cw || 0)
+    return {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      costCny: Number(row.c || 0),
+      // tokens 保持 input+output（向后兼容）；tokensWithCache 才是面板要展示的总量
+      tokens: input + output,
+      tokensWithCache: input + output + cacheRead + cacheWrite,
+    }
   } catch {
-    return { input: 0, output: 0, costCny: 0, tokens: 0 }
+    return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costCny: 0, tokens: 0, tokensWithCache: 0 }
   }
 }
 

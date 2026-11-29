@@ -91,3 +91,38 @@ test('资源：过载判定要两项以上', () => {
   const mild = { availMB: 300, totalMB: 8000, load1: 1, loadKnown: true, cores: 4 }
   assert.equal(isOverloaded(mild).overloaded, false)
 })
+
+test('资源：硬件边界组合——4G/16G × 负载高/低', () => {
+  const hw4G = { cores: 4, totalMB: 3900, freeMB: 2000 }
+  const hw16G = { cores: 8, totalMB: 16000, freeMB: 10000 }
+  const loadLow = { availMB: 10000, totalMB: 16000, load1: 1, loadKnown: true, cores: 8 }
+  const loadHigh = { availMB: 10000, totalMB: 16000, load1: 20, loadKnown: true, cores: 8 }
+
+  // 4G：无论负载高低一律单并发
+  for (const sample of [loadLow, loadHigh]) {
+    const p = planConcurrency({ hardware: hw4G, sample })
+    assert.equal(p.desired, 1)
+  }
+
+  // 16G 负载低：并发放开且准入放行到 desired-1
+  const lowPlan = planConcurrency({ hardware: hw16G, sample: loadLow })
+  assert.ok(lowPlan.desired >= 2, '16G 低负载应至少 2 并发，got ' + lowPlan.desired)
+  assert.equal(isOverloaded(loadLow).overloaded, false)
+
+  // 16G 负载高（单项）：不构成过载（要两项），plan 不因负载单独收紧
+  const highPlan = planConcurrency({ hardware: hw16G, sample: loadHigh })
+  assert.equal(highPlan.desired, lowPlan.desired)
+  assert.equal(isOverloaded(loadHigh).overloaded, false)
+  // 负载高 + 内存低位（两项）才判过载
+  const both = { ...loadHigh, availMB: 300 }
+  assert.equal(isOverloaded(both).overloaded, true)
+
+  // decideAdmission 边界：卡在 desired 上，一进一出
+  for (const plan of [lowPlan, highPlan]) {
+    assert.equal(decideAdmission({ plan, running: plan.desired - 1 }).allow, true)
+    assert.equal(decideAdmission({ plan, running: plan.desired }).allow, false)
+  }
+  const single = planConcurrency({ hardware: hw4G })
+  assert.equal(decideAdmission({ plan: single, running: 0 }).allow, true)
+  assert.equal(decideAdmission({ plan: single, running: 1 }).allow, false)
+})
