@@ -40,6 +40,7 @@ function toLane(row) {
     meta: row.meta ? JSON.parse(row.meta) : null,
     reviewMode: row.review_mode || null,
     lastRevisionId: row.last_revision_id || null,
+    model: row.model || null,
   }
 }
 
@@ -113,6 +114,12 @@ export function adoptSession(db, laneId, sessionId, { label = null, permission =
   db.prepare(
     'UPDATE lanes SET session_id = ?, permission = COALESCE(?, permission), label = COALESCE(?, label), meta = ?, last_used_at = ? WHERE id = ?',
   ).run(sessionId, permission, label, JSON.stringify(meta), Date.now(), laneId)
+  return getLaneById(db, laneId)
+}
+
+export function setLaneModel(db, laneId, model) {
+  const v = String(model || '').trim() || null
+  db.prepare('UPDATE lanes SET model = ? WHERE id = ?').run(v, laneId)
   return getLaneById(db, laneId)
 }
 
@@ -214,6 +221,11 @@ export function findLaneRef(db, raw) {
     const row = db.prepare('SELECT lane_id FROM workitems WHERE id = ?').get(ref)
     return row && row.lane_id ? getLaneById(db, row.lane_id) : null
   }
+  // 允许直接用人能读的名字（工人名 = 线名）：同名取最近活跃的那条
+  try {
+    const row = db.prepare('SELECT id FROM lanes WHERE label = ? ORDER BY last_used_at DESC LIMIT 1').get(ref)
+    if (row) return getLaneById(db, row.id)
+  } catch { /* 老库没有 label 列时忽略 */ }
   return null
 }
 
@@ -240,3 +252,4 @@ export function laneSummary(db, lane, { limit = 1 } = {}) {
     lastTask: last ? { id: last.id, status: last.status, topic: last.topic, intent: last.intent, updatedAt: last.updated_at } : null,
   }
 }
+

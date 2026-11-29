@@ -264,9 +264,9 @@ export async function dispatchWorker({ ctx, cfg, db, item, facts = [], memberTex
   }
   if (!sessionId) sessionId = await createSession()
 
-  // 工人模型：配置/任务指定了就改，但**只改这个工人会话**（agent.model.select 只往会话事件里写
-  // model/selection，不碰 DSH 全局默认；旧做法 session.selectModel 会把选择存成全局默认，已废弃）。
-  const desiredModel = resolveWorkerModel(cfg, item)
+  // 工人模型：任务指定 > 线固定模型 > topic > 全局默认；只改这个会话，不碰 DSH 全局默认。
+  const laneModel = lane && lane.model ? parseModelRef(lane.model) : null
+  const desiredModel = resolveWorkerModel(cfg, item) || laneModel
   if (!desiredModel && item && item.model) {
     log('任务指定的模型格式不对（应为 provider/model）：' + String(item.model))
   }

@@ -18,7 +18,7 @@ import {
   normalizeReviewMode, rejectWorkItem, REVIEW_MODES, submitWorkItem, validateSubmission, splitMerged,
   listWorkItems, rebuildProjection, summaryCounts, transition,
 } from './src/workitems.js'
-import { dispatchWorker, listModelCatalog, parseModelRef, promptSession, svc } from './src/dispatch.js'
+import { dispatchWorker, listModelCatalog, parseModelRef, promptSession, resolveWorkerModel, svc } from './src/dispatch.js'
 import { reviewSubmissionWithModel } from './src/review.js'
 import { acquireLease, expireLeases, releaseItemLeases } from './src/leases.js'
 import { applyHysteresis, decideAdmission, isOverloaded, planConcurrency, probeHardware, sampleUsage } from './src/resources.js'
@@ -38,7 +38,7 @@ import { normalizeWorkerPermission, relayDenialMessage, relayToolAllowed, worker
 import { resolveDbPath, resolveWorkspaceRoot } from './src/paths.js'
 import {
   adoptSession, claimLane, ensureLane, findLaneRef, focusFromText, getLaneById, laneContext as laneRecentContext, laneKeyFor, listLanes, setLaneMeta,
-  lanesBySession, nextQueuedOnLane, releaseLane, repairStuckLanes, sweepIdleLanes,
+  lanesBySession, nextQueuedOnLane, releaseLane, repairStuckLanes, setLaneModel, sweepIdleLanes,
 } from './src/lanes.js'
 import { inferScope } from './src/scope.js'
 import { resolveTaskWorkspace } from './src/workspace.js'
@@ -46,6 +46,7 @@ import { looksLikeFileTask, sniffFiles } from './src/filesniff.js'
 import { analyzeDeletionCommand } from './src/deletion-guard.js'
 import { lastUserMessageAt, readSessionHeader, readSessionEvents, sessionAgeDays, vetWorkerPreset } from './src/session-store.js'
 import { decideAdoptMode } from './src/adopt-policy.js'
+import { modelFromEvents, summarizeSeed, trimSeedEvents } from './src/seed.js'
 import { describeSessions } from './src/session-catalog.js'
 import { auditWorkerGuidance, sessionHasManualInput } from './src/session-audit.js'
 import { addRevision, countRevisions, latestRevision, scanRecentFiles } from './src/revisions.js'
@@ -1033,6 +1034,39 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * seed 的共用实现：把老会话裁剪成一段合适的历史，建一个全新的工人会话。
+   * 为什么要裁剪：架构讨论那种会话动辄几万条事件，整段 seed 既不现实也会把上下文撑爆。
+   */
+  async function createSeededWorker({ agents, target, header }) {
+    const { events } = readSessionEvents(target)
+    if (!events.length) return { ok: false, message: '读不到这个会话的历史事件（可能不是本机会话）' }
+    if (typeof agents.create !== 'function') return { ok: false, message: '不支持创建会话（agents.create）' }
+    const seed = trimSeedEvents(events, { maxEvents: Number(cfg.seedMaxEvents) || 800 })
+    if (!seed.kept) return { ok: false, message: '这个会话里没有可复制的对话内容（只有内部事件）' }
+    // 新 agent 必须带 provider/model，否则 TURN 一开始就报 "has no provider/model"。
+    // 优先用配置的工人模型，没有再沿用老会话当时用的模型。
+    const model = resolveWorkerModel(cfg, null) || modelFromEvents(events)
+    const newId = 'session-' + randomUUID()
+    const handle = await agents.create({
+      sessionId: newId,
+      seed: seed.events,
+      inheritedEventCount: seed.events.length,
+      ...(model ? { agentOptions: model } : {}),
+      meta: {
+        cwd: (header && header.cwd) || cfg.workspaceRoot,
+        agentPreset: cfg.workerPreset,
+        isSeeded: true,
+        parentSession: target,
+        seedKept: seed.kept,
+        seedDropped: seed.dropped,
+        seedFrom: events.length,
+      },
+    })
+    const created = (handle && handle.agent && handle.agent.id) || newId
+    return { ok: true, created, handle, seed, totalEvents: events.length, summary: summarizeSeed(events) }
+  }
+
   ctx.tools.register(defineTool({
     name: 'secretary_sessions',
     description:
@@ -1065,6 +1099,59 @@ export function apply(ctx, config) {
         message: '共 ' + sessions.length + ' 个会话' + (unregisteredCount ? '，其中 ' + unregisteredCount + ' 个还没登记' : '') +
           '。默认规则：工人预设→直接复用；其它预设→seed 复制一份（原会话不动）。',
       }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'secretary_worker',
+    description:
+      '工人（=一条线）管理：op=list 看现有工人和它们的模型；create 新建一个固定模型的工人；set 改某个工人的模型/权限。' +
+      '工人名就是线名，派单时 lane=工人名 即可复用它的会话和模型。',
+    parameters: {
+      op: { type: 'string', description: 'list（默认）| create | set' },
+      name: { type: 'string', description: '工人名（=线名），如「前端」「后端」「代码审计」「QA」' },
+      model: { type: 'string', description: 'provider/model，如 moonshotai-cn/kimi-k3、deepseek-official/deepseek-v4-pro、zai/glm-5.3、qwen/qwen3.8-max' },
+      permission: { type: 'string', description: '可选：这条线的权限档（workspace-write | danger-full-access | read-only | auto-review）' },
+    },
+    output: JSON_OUTPUT,
+    async execute(args) {
+      const op = String(args?.op || 'list').toLowerCase()
+      const name = String(args?.name || '').trim()
+      const model = String(args?.model || '').trim()
+      const permission = String(args?.permission || '').trim() || null
+      const rows = () => listLanes(db, { ownerId: cfg.ownerId, limit: 50 }).map((l) => ({
+        laneId: l.id,
+        name: l.label || l.key,
+        model: l.model || null,
+        permission: l.permission || null,
+        status: l.status,
+        total: Number(db.prepare('SELECT COUNT(*) AS n FROM workitems WHERE lane_id = ?').get(l.id).n || 0),
+      }))
+      if (op === 'list') {
+        const items = rows()
+        return { ok: true, op: 'list', workers: items, message: '共 ' + items.length + ' 个工人（线）' }
+      }
+      if (!name) return { ok: false, message: 'name（工人名）不能为空' }
+      if (op === 'create') {
+        if (!model) return { ok: false, message: '新建工人要给 model（provider/model）' }
+        const lane = ensureLane(db, { ownerId: cfg.ownerId, key: 'worker:' + name, label: name })
+        const updated = setLaneModel(db, lane.id, model)
+        if (permission) { try { db.prepare('UPDATE lanes SET permission = ? WHERE id = ?').run(permission, lane.id) } catch { /* ignore */ } }
+        return {
+          ok: true, op: 'create', laneId: updated.id, name, model: updated.model,
+          message: '已建工人「' + name + '」（模型 ' + model + '）；派单时 lane=' + name + ' 就用它。',
+        }
+      }
+      // set
+      let lane = findLaneRef(db, name)
+      if (!lane) {
+        const row = db.prepare("SELECT * FROM lanes WHERE owner_id = ? AND label = ? ORDER BY last_used_at DESC LIMIT 1").get(cfg.ownerId, name)
+        lane = row ? getLaneById(db, row.id) : null
+      }
+      if (!lane) return { ok: false, message: '找不到工人：' + name + '（用 op=list 看现有的）' }
+      const after = model ? setLaneModel(db, lane.id, model) : lane
+      if (permission) { try { db.prepare('UPDATE lanes SET permission = ? WHERE id = ?').run(permission, lane.id) } catch { /* ignore */ } }
+      return { ok: true, op: 'set', laneId: lane.id, name: after.label || name, model: after.model || null, permission: permission || after.permission || null, message: '已更新工人「' + (after.label || name) + '」' }
     },
   }))
 
@@ -1156,34 +1243,11 @@ export function apply(ctx, config) {
         }
         const mode = policy.mode
         if (mode === 'seed') {
-          const max = Number(cfg.seedMaxEvents) || 2000
-          const { events, header: h2 } = readSessionEvents(target)
-          const h = h2 || header
-          if (!events.length) return { ok: false, message: '读不到这个会话的历史事件（可能不是本机会话）' }
-          if (events.length > max) {
-            return {
-              ok: false,
-              message: '会话事件太多（' + events.length + ' 条 > 上限 ' + max + '），seed 会被拒绝。' +
-                '可以把配置 seedMaxEvents 调大，或先在这个会话里做个总结再登记。',
-            }
-          }
-          if (typeof agents.create !== 'function') return { ok: false, message: '不支持创建会话（agents.create）' }
-          const newId = 'session-' + randomUUID()
-          const handle = await agents.create({
-            sessionId: newId,
-            seed: events,
-            inheritedEventCount: events.length,
-            meta: {
-              cwd: (h && h.cwd) || cfg.workspaceRoot,
-              agentPreset: cfg.workerPreset,
-              isSeeded: true,
-              parentSession: target,
-            },
-          })
-          const created = (handle && handle.agent && handle.agent.id) || newId
+          const seeded = await createSeededWorker({ agents, target, header })
+          if (!seeded.ok) return { ok: false, message: seeded.message }
           await disposeAdoptedHandle(lane.id)
-          adoptedHandles.set(lane.id, { sessionId: created, dispose: handle ? handle.dispose : null, created: true })
-          adoptSession(db, lane.id, created, {
+          adoptedHandles.set(lane.id, { sessionId: seeded.created, dispose: seeded.handle ? seeded.handle.dispose : null, created: true })
+          adoptSession(db, lane.id, seeded.created, {
             label: args?.label ? String(args.label) : null,
             permission: args?.permission ? String(args.permission) : null,
             backfill: args?.backfill === true,
@@ -1192,13 +1256,17 @@ export function apply(ctx, config) {
             ok: true,
             lane_id: lane.id,
             lane_key: key,
-            session_id: created,
+            session_id: seeded.created,
             from: target,
             seeded: true,
             mode: 'seed',
             policyReason: policy.reason,
-            events: events.length,
-            message: '已从老会话复制 ' + events.length + ' 条历史，生成新工人会话 ' + created + '；原会话没动，可以继续聊。',
+            events: seeded.seed.events.length,
+            trimmedFrom: seeded.totalEvents,
+            dropped: seeded.seed.dropped,
+            summary: seeded.summary,
+            message: '已复制 ' + seeded.seed.kept + ' 条近期对话（原会话 ' + seeded.totalEvents + ' 条，裁剪了 ' +
+              (seeded.totalEvents - seeded.seed.kept) + ' 条）生成新工人会话 ' + seeded.created + '；原会话没动，可以继续聊。',
           }
         }
 
@@ -2728,6 +2796,88 @@ export function apply(ctx, config) {
               return send(res, 200, { ok: true, workitem_id: item.id, workspace: cwd, status: 'queued' })
             }
 
+            // POST /secretary/v1/worker：建/改工人（=一条线 + 固定模型），面板以后也能用
+            if (method === 'POST' && path === '/worker') {
+              const body = await readJsonBody(req)
+              const op = String(body.op || 'create').toLowerCase()
+              const name = String(body.name || '').trim()
+              const model = String(body.model || '').trim()
+              if (op === 'list') {
+                return send(res, 200, {
+                  ok: true,
+                  workers: listLanes(db, { ownerId: cfg.ownerId, limit: 50 }).map((l) => ({ laneId: l.id, name: l.label || l.key, model: l.model || null, status: l.status })),
+                })
+              }
+              if (!name) return send(res, 400, { ok: false, error: 'name 不能为空' })
+              if (op === 'create') {
+                if (!model) return send(res, 400, { ok: false, error: 'create 要给 model' })
+                const lane = ensureLane(db, { ownerId: cfg.ownerId, key: 'worker:' + name, label: name })
+                const updated = setLaneModel(db, lane.id, model)
+                if (body.permission) { try { db.prepare('UPDATE lanes SET permission = ? WHERE id = ?').run(String(body.permission), lane.id) } catch { /* ignore */ } }
+                return send(res, 200, { ok: true, op: 'create', laneId: updated.id, name, model: updated.model })
+              }
+              let lane = findLaneRef(db, name)
+              if (!lane) {
+                const row = db.prepare("SELECT id FROM lanes WHERE owner_id = ? AND label = ? ORDER BY last_used_at DESC LIMIT 1").get(cfg.ownerId, name)
+                lane = row ? getLaneById(db, row.id) : null
+              }
+              if (!lane) return send(res, 404, { ok: false, error: '找不到工人：' + name })
+              if (model) setLaneModel(db, lane.id, model)
+              if (body.permission) { try { db.prepare('UPDATE lanes SET permission = ? WHERE id = ?').run(String(body.permission), lane.id) } catch { /* ignore */ } }
+              return send(res, 200, { ok: true, op: 'set', laneId: lane.id, name, model: model || lane.model || null })
+            }
+
+            // POST /secretary/v1/adopt：把已有会话拉进系统（和 secretary_adopt 同一套策略）
+            if (method === 'POST' && path === '/adopt') {
+              const body = await readJsonBody(req)
+              const target = String(body.session_id || '').trim()
+              if (!target) return send(res, 400, { ok: false, error: 'session_id 不能为空' })
+              const agents = svc(ctx, 'agents')
+              if (!agents || typeof agents.get !== 'function') return send(res, 503, { ok: false, error: 'agents 服务不可用' })
+              const header = readSessionHeader(target)
+              if (!header) return send(res, 404, { ok: false, error: '读不到这个会话：' + target })
+              const policy = decideAdoptMode({
+                requestedMode: body.mode,
+                preset: header.agentPreset,
+                workerPreset: cfg.workerPreset,
+                lastUserMessageAt: lastUserMessageAt(target),
+                force: body.force === true,
+              })
+              if (!policy.ok) return send(res, 409, { ok: false, error: policy.reason, mode: policy.mode })
+              const label = body.label ? String(body.label) : null
+              const key = body.lane_key ? String(body.lane_key) : laneKeyFor({ sessionId: target, channel: 'gui', peer: cfg.ownerId })
+              let lane = null
+              try {
+                lane = ensureLane(db, { ownerId: cfg.ownerId, key, label })
+              } catch (err) {
+                return send(res, 500, { ok: false, error: '建线失败：' + describeError(err) })
+              }
+              const permission = body.permission ? String(body.permission) : null
+              try {
+                if (policy.mode === 'seed') {
+                  const seeded = await createSeededWorker({ agents, target, header })
+                  if (!seeded.ok) return send(res, 500, { ok: false, error: seeded.message })
+                  await disposeAdoptedHandle(lane.id)
+                  adoptedHandles.set(lane.id, { sessionId: seeded.created, dispose: seeded.handle ? seeded.handle.dispose : null, created: true })
+                  adoptSession(db, lane.id, seeded.created, { label, permission, backfill: body.backfill === true })
+                  return send(res, 200, {
+                    ok: true, mode: 'seed', laneId: lane.id, laneKey: key, sessionId: seeded.created,
+                    from: target, fromEvents: seeded.totalEvents, kept: seeded.seed.kept, dropped: seeded.seed.dropped,
+                    trimmed: seeded.seed.trimmed, summary: seeded.summary, reason: policy.reason,
+                  })
+                }
+                if (!agents.get(target)) {
+                  const handle = await agents.resume({ resumeSessionId: target })
+                  if (!handle || !handle.agent) return send(res, 500, { ok: false, error: '恢复会话失败：' + target })
+                  adoptedHandles.set(lane.id, { sessionId: target, dispose: handle.dispose || null, created: false })
+                }
+                adoptSession(db, lane.id, target, { label, permission, backfill: body.backfill === true })
+                return send(res, 200, { ok: true, mode: 'reuse', laneId: lane.id, laneKey: key, sessionId: target, reason: policy.reason, warning: policy.warning })
+              } catch (err) {
+                return send(res, 500, { ok: false, error: '登记失败：' + describeError(err) })
+              }
+            }
+
             if (method === 'POST' && path === '/tool-requests/decide') {
               const body = await readJsonBody(req)
               const id = String(body.id || '').trim()
@@ -3205,6 +3355,9 @@ export function apply(ctx, config) {
 }
 
 export { DELIVERY_LEVEL }
+
+
+
 
 
 

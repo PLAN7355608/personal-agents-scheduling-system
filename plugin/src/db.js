@@ -7,6 +7,13 @@ import { SCHEMA_VERSION } from './types.js'
 
 const MIGRATIONS = [
   {
+    version: 21,
+    sql: `
+-- 每条线可以固定一个工人模型（前端用 KIMI、后端用 DeepSeek、审计用 GLM、QA 用千问这类分工）
+ALTER TABLE lanes ADD COLUMN model TEXT;
+`,
+  },
+  {
     version: 20,
     sql: `
 -- 共享黑板：同一条线上的工人之间同步结论/待办/决定，不需要互相直接对话
@@ -497,3 +504,4 @@ export function withTransaction(db, fn) {
     throw err
   }
 }
+
