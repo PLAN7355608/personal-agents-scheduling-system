@@ -2956,13 +2956,16 @@ export function apply(ctx, config) {
                   workspace: l.workspace || null,
                   reviewMode: l.reviewMode || null,
                   lastUsedAt: l.lastUsedAt || null,
+                  // 工人线（key=worker:xxx）即使还没派过活也要显示，否则面板上看不到自己的工人
+                  isWorker: String(l.key || '').startsWith('worker:'),
+                  model: l.model || null,
                   total: items.length,
                   running: items.filter((i) => ['running', 'submitted', 'queued', 'triaged'].includes(i.status)).length,
                   done: items.filter((i) => i.status === 'done').length,
                   failed: items.filter((i) => ['failed', 'blocked'].includes(i.status)).length,
                   items,
                 }
-              }).filter((g) => g.total > 0 || g.status === 'active')
+              }).filter((g) => g.total > 0 || g.status === 'active' || g.isWorker)
               const loose = [...nodes.values()]
                 .filter((n) => !n.laneId || !laneIds.has(n.laneId))
                 .sort((a, b) => b.createdAt - a.createdAt)
@@ -3003,6 +3006,8 @@ export function apply(ctx, config) {
                   status: l.status,
                   workspace: l.workspace,
                   reviewMode: l.reviewMode,
+                  model: l.model || null,
+                  isWorker: String(l.key || '').startsWith('worker:'),
                   sessionId: l.sessionId,
                   revisions: Number(rev.c),
                   total: mapped.length,
@@ -3355,6 +3360,7 @@ export function apply(ctx, config) {
 }
 
 export { DELIVERY_LEVEL }
+
 
 
 

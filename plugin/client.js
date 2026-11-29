@@ -168,9 +168,12 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
         style: { cursor: 'pointer', fontSize: 11.5, display: 'flex', gap: 6, alignItems: 'baseline', padding: '2px 0' },
       },
       h('span', { style: { color: C.dim, width: 8 } }, off ? '▸' : '▾'),
-      h('span', { style: { flex: 1, color: C.fg, fontWeight: 600 } }, g.label || '线 ' + String(g.id).slice(5, 13)),
+      h('span', { style: { flex: 1, color: C.fg, fontWeight: 600 } },
+        (g.label || '线 ' + String(g.id).slice(5, 13)) +
+        (g.model ? h('span', { style: { fontSize: 9.2, color: C.accent, fontWeight: 400, marginLeft: 5 } }, '· ' + String(g.model).split('/').slice(-1)[0]) : null)),
       h('span', { style: { fontSize: 9.6, color: C.dim } },
-        '在办 ' + (g.running || 0) + ' / 共 ' + g.total + (g.failed ? ' · 卡 ' + g.failed : '') + (g.done ? ' · 完 ' + g.done : ''))),
+        (g.total ? '在办 ' + (g.running || 0) + ' / 共 ' + g.total : (g.isWorker ? '空闲工人' : '0 单')) +
+        (g.failed ? ' · 卡 ' + g.failed : '') + (g.done ? ' · 完 ' + g.done : ''))),
       off ? null : h('div', { style: { marginLeft: 10 } }, (g.items || []).map((w) => taskRow(w, 0))))
   }
   const outline = () => {

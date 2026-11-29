@@ -472,6 +472,16 @@ export function migrate(db) {
       db.exec('COMMIT')
       current = m.version
     } catch (err) {
+      const msg = String((err && err.message) || '')
+      // 并发/手工跑过同一条迁移（列已存在）时，不要因此让插件起不来：把版本记上继续。
+      if (/duplicate column name/i.test(msg)) {
+        try {
+          db.prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schemaVersion', ?)").run(String(m.version))
+          db.exec('COMMIT')
+          current = m.version
+          continue
+        } catch { /* 记不上就按普通失败处理 */ }
+      }
       db.exec('ROLLBACK')
       throw err
     }
