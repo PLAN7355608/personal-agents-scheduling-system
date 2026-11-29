@@ -284,7 +284,7 @@ code,.mono{font-family:var(--mono)}
 
   <!-- ================= 下一步计划 ================= -->
   <section class="tabpane" id="pane-next" role="tabpanel">
-    <div class="bar"><span class="hint">按「模型 → 观察 → 安全 → 平台依赖 → 体验 / 质量 → 自动化 → 兼容 → 入口 → 评审」排，均来自 04 落地设计与 10-问题与待观察；最后附「暂缓」。</span></div>
+    <div class="bar"><span class="hint">按「模型 → 观察 → 安全 → 平台依赖 → 体验 / 质量 → 自动化 → 兼容 → 入口 → 评审」排，均来自 04 落地设计与 问题清单；最后附「暂缓」。</span></div>
     <div class="grid2" id="nextList"></div>
   </section>
 </main>
@@ -362,8 +362,8 @@ const DATA = /*DATA_START*/{
  "what":"把普通 DSH 对话（默认预设 standard）拉进 PASS 的合规路径：只读嗅探 → 登记成一条线 → 需要时注销。原则是原对话一个字都不动：非工人预设默认 seed，把历史复制进一个新工人会话；5 分钟内有主人输入也降级 seed；注销只解绑并只 dispose 内核自建的会话，主人原来的会话不 unload。",
  "impl":[{"c":"secretary_sessions / GET /secretary/v1/sessions","n":"只读：预设 / 最后活跃 / 体积 / 是否已登记 / 是否当前会话"},{"c":"src/session-catalog.js 的 describeSessions","n":"工具与 HTTP 共用同一份会话描述"},{"c":"src/adopt-policy.js 的 decideAdoptMode","n":"工人预设且空闲→reuse；其它→seed；最近有人说话→seed；显式 reuse 非工人预设直接拒，force 放行带警告"},{"c":"secretary_adopt op=register / release","n":"register 登记；release 只解绑；事件 session.bound / session.released"}],
  "src":"plugin/src/session-catalog.js 的 describeSessions、plugin/src/adopt-policy.js 的 decideAdoptMode",
- "docs":["HANDOFF §5.1 会话嗅探 / 登记 / 注销","HANDOFF §5.1.1 开发者模式","WORKLOG 2026-11-28 22:50–23:10"],
- "limit":"开发者模式（主人 2026-11-29 决定，暂不收紧）：mode=reuse force=true 可复用任意预设的会话（含主人自己的对话），5 分钟活跃保护与预设检查都能被 force 绕过；steer 注入的消息 source.kind 仍是 user，看起来像主人自己打的字。这是一条提权路径，收紧步骤见 HANDOFF §5.1.1，别自己开工。"},
+ "docs":["交接文档 §5.1 会话嗅探 / 登记 / 注销","交接文档 §5.1.1 开发者模式","工作日志 2026-11-28 22:50–23:10"],
+ "limit":"开发者模式（主人 2026-11-29 决定，暂不收紧）：mode=reuse force=true 可复用任意预设的会话（含主人自己的对话），5 分钟活跃保护与预设检查都能被 force 绕过；steer 注入的消息 source.kind 仍是 user，看起来像主人自己打的字。这是一条提权路径，收紧步骤见 交接文档 §5.1.1，别自己开工。"},
 
 "kernel":{"title":"中央处理（内核）","short":"确定性代码 · 不思考，但可调 judge","layer":"kernel","status":"done",
  "what":"一个常驻 DSH Host 的确定性内核：记账、调度、裁决、审批。它「不思考」，需要判断时调用 judge（L1）；模型只活在 Relay 与 Worker 两个会话里。入口断了内核还在。",
@@ -378,7 +378,7 @@ const DATA = /*DATA_START*/{
 "k-fsm":{"title":"任务状态机","short":"intake → submitted → done / failed …","layer":"kernel","status":"done",
  "what":"任务状态机：intake → triaged → queued → running → submitted → done / failed / blocked / waiting_human / cancelled / merged。running → submitted 是工人交了活（work_finish），submitted → done 要过验收（self / auto / owner / model 四种模式，驳回则返工）；每次转移都写 item.state（from / to / reason）。没有 finish 一律不算成功。",
  "impl":[{"c":"src/workitems.js","n":"状态迁移、finish / accept / reject、重试上限 2 次、取消、合并 / 拆分"},{"c":"验收四模式","n":"self 提交即过 / auto 只读模型核对 / owner 等主人点 / model 预留；review_mode 存任务与线"},{"c":"表 workitems","n":"status / kind / intent / budget / parent_id / metrics / origin / acceptance / evidence / review_mode"}],
- "docs":["04 §3 状态机","02 §7.2 完成判定","HANDOFF §1 验收 + 证据 + 驳回"],"limit":"静默失败视为 bug：任何非终态超时都必须产生事件（至少 blocked）。"},
+ "docs":["04 §3 状态机","02 §7.2 完成判定","交接文档 §1 验收 + 证据 + 驳回"],"limit":"静默失败视为 bug：任何非终态超时都必须产生事件（至少 blocked）。"},
 
 "k-sched":{"title":"调度 / 派单","short":"串行 · 并行 · 去重 · 重试","layer":"kernel","status":"done",
  "what":"线内串行、跨线并行；有延迟归并窗口；建单先做同类去重（k-dedupe）；看门狗负责派单超时、卡线修复、空闲线回收，活跃度按「任务最近事件」算（k-watchdog）；失败自动重试 ≤2 次（30s / 120s）。",
@@ -388,22 +388,22 @@ const DATA = /*DATA_START*/{
 "k-watchdog":{"title":"看门狗活跃度","short":"按任务最近事件算 · 不误判干活的人","layer":"kernel","status":"done",
  "what":"判断「running 的工人是不是没进展」时，不再只看 workitems.updated_at，而是取这个任务最近一条事件的时间（events 里的 MAX(ts)）：工人一直在调工具、跑命令，就不算超时。之前只看时间戳，把正在干活的工人误判成「15 分钟无进展」并标 blocked，还顺手触发了重复派单。",
  "impl":[{"c":"index.js 看门狗","n":"COALESCE((SELECT MAX(e.ts) FROM events e WHERE e.workitem_id = w.id), w.updated_at) < cutoff 才判超时"},{"c":"cfg.workerTimeoutSec","n":"默认 900 秒；看门狗每 30 秒扫一次"},{"c":"超时动作","n":"转 blocked（needsHuman）→ 关工人会话 → notifyDelivery(blocked) → 释放并推进本线"}],
- "docs":["04 §21.1 一活两单","WORKLOG 2026-11-23 21:25–21:38"],"limit":"只解决「误判」：单条工具调用卡很久时同样没有新事件，仍会被判超时；要区分「长命令」得加心跳。"},
+ "docs":["04 §21.1 一活两单","工作日志 2026-11-23 21:25–21:38"],"limit":"只解决「误判」：单条工具调用卡很久时同样没有新事件，仍会被判超时；要区分「长命令」得加心跳。"},
 
 "k-async":{"title":"异步派单","short":"建完即返回 · 不阻塞对话","layer":"kernel","status":"done",
  "what":"secretary_create_task 建完账就返回「已派出（id）、queued」，不再等工人跑完。Relay 这一轮可以立刻结束，主人能在同一个会话里继续交代别的；结果靠回灌（k-notify）或面板看。secretary_wait 只在主人明确说「等结果」时才用。之前是同步等待：派完活这一轮不结束，主人就没法继续说话。",
  "impl":[{"c":"index.js::secretary_create_task","n":"建账 → triaged → queued → scheduleDispatch → 立即返回 { workitem_id, status: 'queued' }"},{"c":"index.js::secretary_wait","n":"保留但默认不用：主人明确要求等结果时才调"},{"c":"relay preset 工具描述","n":"「建完立刻回主人一句已派出，默认不要等待」"}],
- "docs":["04 §43 v0.31 异步派单","WORKLOG 2026-11-22 21:55–22:03"],"limit":"异步后「下一单依赖上一单结果」不会自动排队，要主人再推一句或显式 wait；任务依赖（DAG）还没做。"},
+ "docs":["04 §43 v0.31 异步派单","工作日志 2026-11-22 21:55–22:03"],"limit":"异步后「下一单依赖上一单结果」不会自动排队，要主人再推一句或显式 wait；任务依赖（DAG）还没做。"},
 
 "k-notify":{"title":"GUI 回灌","short":"guiNotify 默认关 · notify=true 单开","layer":"kernel","status":"done",
  "what":"任务结束（done / failed / blocked）时，由内核把结果投回来源 Relay 会话（session.prompt），不用 Relay 干等。全局开关 guiNotify.enabled 默认 false（不打扰正在聊的事）；单任务 create_task(notify=true) 可覆盖。回灌成功写 notify.sent，失败写 notify.failed 兜底，结果仍能在面板看到。来源会话记在 workitems.source_session_id（schema v16）。",
  "impl":[{"c":"index.js::notifyDelivery","n":"item.notify 或 cfg.guiNotify.enabled 任一为真，且来源是 gui、有 sourceSessionId 才回灌"},{"c":"promptSession(ctx, sourceSessionId)","n":"投一条「【秘书汇报】任务完成/失败/卡住：…（id）」"},{"c":"事件 notify.sent / notify.failed","n":"成功与失败都留痕，失败不重试、不阻塞"},{"c":"workitems.notify / source_session_id","n":"schema v16 新增两列，面板 / 账本可审计"}],
- "docs":["04 §43 v0.31 GUI 回灌","WORKLOG 2026-11-22 21:55–22:03"],"limit":"回灌等于往 Relay 会话里插一条消息，可能打断主人正在说的话，所以默认关；失败只记事件，不自动重发。"},
+ "docs":["04 §43 v0.31 GUI 回灌","工作日志 2026-11-22 21:55–22:03"],"limit":"回灌等于往 Relay 会话里插一条消息，可能打断主人正在说的话，所以默认关；失败只记事件，不自动重发。"},
 
 "k-dedupe":{"title":"派单去重","short":"同工作区同类在办 → 复用不建单","layer":"kernel","status":"done",
  "what":"建任务前先看同工作区有没有「同类在办」的任务（intake / triaged / queued / running / waiting_human / blocked）：需求文本归一化后用字符级最长公共子序列算相似度，≥0.85 就判同类，直接返回 reused 和原任务 id，不再建新单——避免一活两单、两个工人并发改同一台机器。确实要另起一单传 force=true。",
  "impl":[{"c":"src/dedupe.js::normalizeIntent / intentSimilar","n":"去空白与标点后比 LCS；短于 12 字的文本不判相似，避免误复用"},{"c":"src/dedupe.js::pickDuplicate","n":"在同工作区候选里取第一条相似的"},{"c":"index.js::secretary_create_task(force)","n":"force=true 绕过去重；命中返回 { reused: true, workitem_id, status }"}],
- "docs":["04 §21.1 一活两单","WORKLOG 2026-11-23 21:25–21:38","plugin/tests/unit/dedupe.test.mjs"],"limit":"纯规则相似度：「几乎一样但确实不同」的任务会被并到旧单（reused 只在返回值里说，不弹确认）；阈值是否合适还要看真实样本。"},
+ "docs":["04 §21.1 一活两单","工作日志 2026-11-23 21:25–21:38","plugin/tests/unit/dedupe.test.mjs"],"limit":"纯规则相似度：「几乎一样但确实不同」的任务会被并到旧单（reused 只在返回值里说，不弹确认）；阈值是否合适还要看真实样本。"},
 
 "k-wm":{"title":"Worker 管理","short":"preset · 权限档 · 审批默认 ask · 白名单","layer":"kernel","status":"done",
  "what":"建工人会话时定三件事：预设 preset、权限档（默认 workspace-write，可申请 danger-full-access / read-only / auto-review）、审批策略（默认 ask，无人值守时审批请求失败即拒绝）；工具按白名单 + 申请放行。线绑的会话空闲只卸载不换人：派单时优先 resume 原会话，并且 resume 带 setup 重新挂 worker preset（v0.31 修的大 bug：不重挂就会恢复出一个没有工具的工人）。",
@@ -414,42 +414,42 @@ const DATA = /*DATA_START*/{
  "what":"派单后完全没有回音的兜底：最常见是 agents.resume 到一个已经死掉的旧会话，prompt 被静默丢弃，任务永远停在 running。判定要两个信号都缺席——账本里没有 worker 事件，且工人会话日志在派单后 60 秒之后也没再写过；满 8 分钟就转 blocked、清掉线的会话绑定，让下一次派单换新工人。",
  "impl":[{"c":"src/recovery.js 的 findSilentDispatches","n":"默认 silentMs = 8 分钟；派单时间取最近一条 item.state 事件"},{"c":"src/recovery.js 的 sessionWroteSince","n":"读会话日志 mtime；派单时 prompt 本身写一次，所以要求晚于派单 +60s 才算活"},{"c":"cfg.dispatchSilentSec","n":"可调，最小 120 秒；watchdog 每轮扫一次并写 blocked"}],
  "src":"plugin/src/recovery.js 的 findSilentDispatches / sessionWroteSince",
- "docs":["WORKLOG 2026-11-27 20:20–21:00","HANDOFF §1 派单无回音兜底"],"limit":"只覆盖「一点信号都没有」：工人跑长命令时既没工具事件也没日志，也会被误判；阈值按机器调。"},
+ "docs":["工作日志 2026-11-27 20:20–21:00","交接文档 §1 派单无回音兜底"],"limit":"只覆盖「一点信号都没有」：工人跑长命令时既没工具事件也没日志，也会被误判；阈值按机器调。"},
 
 "k-workers":{"title":"五个工人 · 线级模型","short":"lanes.model · lane=工人名 · dispatch.js","layer":"kernel","status":"done",
  "what":"把「一个工人 = 一条线」落成固定分工：每条线存一个默认模型（schema v21 的 lanes.model），派单时 lane=工人名 就复用这个工人和它的模型，不用每次点名。现有五个：前端 kimi-k3、后端 deepseek-v4-pro、代码审计 glm-5.3、QA qwen3.8-max、研究汇总 kimi-k3。模型优先级：任务指定 > 线 > topic 覆盖 > 全局 workerModel > DSH 默认。",
  "impl":[{"c":"src/dispatch.js 的 resolveWorkerModel","n":"任务 model → workerModelByTopic[topic] → 全局 workerModel；返回空时派单处用 lane.model 兜底"},{"c":"src/lanes.js 的 setLaneModel","n":"写 lanes.model（schema v21）；secretary_worker op=create/set 调它"},{"c":"secretary_worker + POST /secretary/v1/worker","n":"op=list/create/set；工人名就是线名，lane=前端 直接复用会话与模型"},{"c":"五个工人（本机实测）","n":"前端 moonshotai-cn/kimi-k3 · 后端 deepseek-official/deepseek-v4-pro · 代码审计 zai/glm-5.3 · QA qwen/qwen3.8-max · 研究汇总 moonshotai-cn/kimi-k3"}],
  "src":"plugin/src/dispatch.js 的 resolveWorkerModel、plugin/src/lanes.js 的 setLaneModel",
- "docs":["HANDOFF §5.2 工人与线级模型","WORKLOG 2026-11-29 18:45–19:05","schema v21（plugin/src/db.js）"],"limit":"工人是 DB 里的真线（有 lane_id），不是配置文件：换模型要 op=set 逐条改，删线要清会话绑定。"},
+ "docs":["交接文档 §5.2 工人与线级模型","工作日志 2026-11-29 18:45–19:05","schema v21（plugin/src/db.js）"],"limit":"工人是 DB 里的真线（有 lane_id），不是配置文件：换模型要 op=set 逐条改，删线要清会话绑定。"},
 
 "k-board":{"title":"共享黑板","short":"同线共享状态 · 不是聊天 · board.js","layer":"kernel","status":"done",
  "what":"工人和 Relay 共用的贴条板：同一条线一个视图，钉住的贴子所有线都能看到。用来同步「结论 / 事实 / 待办 / 决定 / 卡点」，后面的工人先读板子再干活，避免重复劳动。一条最多 4000 字（长内容写文件再贴路径）；只贴不推——黑板是共享状态，不是聊天。",
  "impl":[{"c":"src/board.js 的 postBoard / listBoard / removeBoard","n":"读写板子；kind ∈ note / fact / todo / decision / blocked；按线读时把 pinned 与全局条一起带出"},{"c":"表 board_posts（schema v20）","n":"owner_id / lane_id / workitem_id / kind / text / pinned / created_at + 按线索引"},{"c":"secretary_board_post / secretary_board_read","n":"工人与 Relay 共用；不填 lane 用当前任务所在的线，all=true 读全量"},{"c":"GET /secretary/v1/board","n":"面板「黑板」页读同一份数据（最近 40 条）"}],
  "src":"plugin/src/board.js 的 postBoard / listBoard / removeBoard",
- "docs":["HANDOFF §1 已跑功能 / §5 工具清单","WORKLOG 2026-11-27 20:20–21:00","schema v20（plugin/src/db.js）"],"limit":"只贴不推：不会叫醒任何人；面板发帖入口还没做（缺 POST /secretary/v1/board）。"},
+ "docs":["交接文档 §1 已跑功能 / §5 工具清单","工作日志 2026-11-27 20:20–21:00","schema v20（plugin/src/db.js）"],"limit":"只贴不推：不会叫醒任何人；面板发帖入口还没做（缺 POST /secretary/v1/board）。"},
 
 "k-alerts":{"title":"运行告警","short":"5 类要人看一眼的事 · /panel.alerts","layer":"kernel","status":"done",
  "what":"面板顶部的一条告警汇总，不用点开就知道哪里不对：派单后没回音（silent）、快超时（slow，超过 workerTimeoutSec 的 70% 还没新事件）、待验收（submitted 数）、待批工具申请、资源过载（resources 判定）。都在 /panel 的 alerts 段算完再下发，前端只负责渲染。",
  "impl":[{"c":"plugin/index.js 的 /panel → alerts","n":"五类：silent / slow / review / tool / resource；level 分 warn / info"},{"c":"src/recovery.js 的 findSilentDispatches","n":"与无回音判死共用同一函数，口径一致"},{"c":"workitems / tool_requests / state.overloaded","n":"待验收数、待批数、过载信号；检测失败不影响面板"}],
  "src":"plugin/index.js 的 /panel 路由（alerts 段）",
- "docs":["WORKLOG 2026-11-27 20:20–21:00","HANDOFF §1 面板告警"],"limit":"只汇总不通知：告警躺在面板里，没人看就等于没有；点击跳转到任务还没做。"},
+ "docs":["工作日志 2026-11-27 20:20–21:00","交接文档 §1 面板告警"],"limit":"只汇总不通知：告警躺在面板里，没人看就等于没有；点击跳转到任务还没做。"},
 
 "k-permpolicy":{"title":"权限上限 / 工作区白名单","short":"maxWorkerPermission · permission-policy.js","layer":"kernel","status":"done",
  "what":"两道硬闸，任何来源（工具 / HTTP / 定时）都过一遍：① 权限上限——请求的档位比 maxWorkerPermission 高就降级（默认上限 workspace-write，要 elevated 得改配置）；② 工作区白名单——任务工作区必须在 allowedWorkspaces（或 workspaceRoot）之内，否则拒绝建单。判据是纯函数，有单测。",
  "impl":[{"c":"src/permission-policy.js 的 clampPermission","n":"按 PERMISSION_RANK 排序比较；超限降级并返回 downgraded / from / reason"},{"c":"src/permission-policy.js 的 checkWorkspace","n":"allowedWorkspaceList + 真实路径比对；越界直接拒"},{"c":"plugin/index.js 的 create_task / POST /tasks","n":"建单前两条路都过闸：clampPermission + checkWorkspace"}],
  "src":"plugin/src/permission-policy.js 的 clampPermission / checkWorkspace / allowedWorkspaceList",
- "docs":["HANDOFF §8 开发 / 部署规矩","plugin/tests/unit/permission-policy.test.mjs"],"limit":"白名单为空时只放行 workspaceRoot；改上限要动配置，不能靠任务参数自己提。"},
+ "docs":["交接文档 §8 开发 / 部署规矩","plugin/tests/unit/permission-policy.test.mjs"],"limit":"白名单为空时只放行 workspaceRoot；改上限要动配置，不能靠任务参数自己提。"},
 
 "k-guardfail":{"title":"fail-closed 灰度","short":"守卫出错才拒 · 默认关 · 只 danger 档","layer":"kernel","status":"done",
  "what":"守卫自己出错时怎么办：默认 fail-open（放行），免得主人自己的会话被守卫 bug 锁死；但工人 / Relay 在 danger-full-access 档出错时放行代价太大，所以留了灰度开关 guardFailClosed（默认关）——只对灰度权限档里的工人 / Relay 改成拒绝，并写 guard.error 事件与计数。",
  "impl":[{"c":"src/orchestration.js 的 guardFallbackDecision","n":"enabled=false 默认放行；只对 isWorker / isRelay 且权限档命中 tiers 的会话改拒绝"},{"c":"配置 guardFailClosed / guardFailClosedTiers","n":"默认 false / ['danger-full-access']"},{"c":"plugin/index.js 守卫 try/catch","n":"异常时调它并写 guard.error；/status 报 guardErrors 计数"}],
  "src":"plugin/src/orchestration.js 的 guardFallbackDecision",
- "docs":["git 2a29731 feat(守卫)：fail-closed 灰度","HANDOFF §8"],"limit":"灰度还没开（现网仍 fail-open）；打开前先确认 guardErrors 计数为 0，否则会误伤正常任务。"},
+ "docs":["git 2a29731 feat(守卫)：fail-closed 灰度","交接文档 §8"],"limit":"灰度还没开（现网仍 fail-open）；打开前先确认 guardErrors 计数为 0，否则会误伤正常任务。"},
 
 "k-model":{"title":"模型路由","short":"15 个模型 · 任务级优先 · 不换工人","layer":"kernel","status":"done",
  "what":"派单时给工人挑模型，不动 Relay / 对话层。优先级从高到低：任务级显式指定 model: provider/model（Relay 或主人点名）→ workerModelByTopic[topic] → 全局 workerModel → 跟随 DSH 默认。切换模型不换工人：同一个工人会话可以中途换（agent.model.select 只追加模型选择事件，不写 DSH 全局默认），只影响这个工人。任务实际用的模型会落账（item.running 的 payload.model、workitems.model）。",
  "impl":[{"c":"dispatch.js::parseModelRef / resolveWorkerModel","n":"显式 model → byTopic → workerModel → 空（DSH 默认）"},{"c":"15 个可路由模型","n":"DeepSeek：deepseek-official / deepseek-account（deepseek-flash、deepseek-v4-pro）；GLM zai：glm-4.7 / glm-5-turbo / glm-5.2 / glm-5.2-highspeed / glm-5.3 / glm-5.3-flash / glm-5.3-highspeed；Kimi moonshotai-cn：kimi-k2.6 / kimi-k2.7-code / kimi-k2.7-code-highspeed / kimi-k3"},{"c":"secretary_models","n":"列出 DSH 当前可路由模型：provider 分组 / 模型 / 推理档位 / 默认值 / 当前配置"},{"c":"agent.model.select（不写全局默认）","n":"只影响这个工人，不污染 Relay 与 DSH 默认"},{"c":"workitems.model（schema v14）","n":"任务实际 / 指定的模型，可审计"},{"c":"Relay preset 规则","n":"主人点名模型才传 model，没点名不许自己挑"}],
- "docs":["11-模型接入与选择","04 §41 v0.28 工人模型可选","WORKLOG 2026-11-21 14:31–15:48"],"limit":"自动选模型接口预留（workerModelAuto.enabled = false），暂不启用；模型切换用 agent.model.select（只追加会话选择，不写全局默认）。",
+ "docs":["模型接入文档","04 §41 v0.28 工人模型可选","工作日志 2026-11-21 14:31–15:48"],"limit":"自动选模型接口预留（workerModelAuto.enabled = false），暂不启用；模型切换用 agent.model.select（只追加会话选择，不写全局默认）。",
  "next":"自动选模型要等 DEV-001 模型效果记录表有数据后再定策略（按任务复杂度 / 历史效果 / 价格），Relay 没被点名时不自己挑。"},
 
 "k-gov":{"title":"工具治理","short":"申请 → 裁判 → 授权 / 收回","layer":"kernel","status":"done",
@@ -477,7 +477,7 @@ const DATA = /*DATA_START*/{
 "k-http":{"title":"HTTP 面板 & 审批","short":"/panel · 任务树 · 泳道 · 黑板 · 审批","layer":"kernel","status":"done",
  "what":"token 鉴权的 HTTP：状态 / 面板 / 任务树 / 泳道 / 黑板 / 会话 / 线 / 统计 / 任务 / 单任务 trace / outbox。写入口有五个——POST /inbound（外部 adapter）、POST /tasks（外部入口建单）、POST /outbox/:id/ack（回执）、POST /tool-requests/decide（批准 / 拒绝工具申请）、POST /worker（建 / 改工人）；另加 POST /tool-requests/revoke 收授权。面板是右下角胶囊 + 三个 tab（任务树按线分组、泳道时间轴、黑板）；/panel 带 alerts 告警汇总，待批申请直接给「批准 / 拒绝」按钮（approve 只给 once）。",
  "impl":[{"c":"GET /secretary/v1/{status,panel,tree,board,sessions,lanes,stats,workitems,workitems/:id/trace,outbox}","n":"只读查询；/panel 带 alerts / toolRequests（pending+escalated）/ system / cost"},{"c":"POST /secretary/v1/{tasks,inbound,outbox/:id/ack,tool-requests/decide,worker}","n":"建单 / 投递 / 回执 / 审批 / 建工人；面板只批 once"},{"c":"client.js","n":"胶囊（计数 / 花费 / 资源 / 告警 / 在办）+ TreeAndLanes：任务树 / 泳道 / 黑板"},{"c":"同源守卫（authorized）","n":"无 token 时写操作必须同源 Origin：外站 401；POST 必须 application/json，否则 415"}],
- "docs":["04 §4.3 HTTP","HANDOFF §4 HTTP 接口","WORKLOG 2026-11-23 21:41–21:47 面板审批"],"limit":"除审批 / 建工人外仍只读；面板审批只给 once，lane / global 还得在对话里批。"},
+ "docs":["04 §4.3 HTTP","交接文档 §4 HTTP 接口","工作日志 2026-11-23 21:41–21:47 面板审批"],"limit":"除审批 / 建工人外仍只读；面板审批只给 once，lane / global 还得在对话里批。"},
 
 "k-reporter":{"title":"Reporter 交付决策","short":"L0–L3 · 静音时段 · 每日预算","layer":"kernel","status":"partial",
  "what":"决定一条消息该用哪级打扰：L0 只记账 / L1 进面板 / L2 回当前对话 / L3 主动推送。只有「需要人」和「出错」够格 L3，且受静音时段（默认 23–8）与每日预算（默认 6 条）限制，超了就降级成 L2。",
@@ -509,19 +509,19 @@ const DATA = /*DATA_START*/{
 "w-stop":{"title":"取消即停手","short":"cancelled / blocked 后下一次调用即中止","layer":"worker","status":"done",
  "what":"任务被取消（cancelled）、合并（merged）或判 blocked 之后，工人下一次工具调用直接被守卫拒绝，并收到「立即停止，不要再改文件或系统」的指令——不再等模型自己发现任务已结束。事故里工人 A 被取消后还继续跑 5 分钟、提权改 hosts，就是因为取消只改了状态。",
  "impl":[{"c":"index.js tools.guard","n":"按 sessions.workitem_id 查任务状态，命中 cancelled / merged / blocked 即拒绝"},{"c":"secretary_cancel_task","n":"把任务置 cancelled（终态）；拦在守卫层生效"},{"c":"实测","n":"取消后下一次 pwsh 被拦，工人立即退出"}],
- "docs":["04 §21.1 遗留","WORKLOG 2026-11-23 21:25–21:38"],"limit":"拦不住正在进行的那一次模型生成或单条命令；彻底 abort 要等 DSH agent 层接口。"},
+ "docs":["04 §21.1 遗留","工作日志 2026-11-23 21:25–21:38"],"limit":"拦不住正在进行的那一次模型生成或单条命令；彻底 abort 要等 DSH agent 层接口。"},
 
 "w-filemap":{"title":"文件地图","short":"map·big·recent · 只读 · 8 秒预算 · filemap.js","layer":"worker","status":"done",
  "what":"给主人和工人一个「东西都在哪」的视角：只读、不删不改、不跟随符号链接。map 按根下第一层目录汇总体积 / 文件数 / 最近改动，big 按大小找大文件，recent 找最近改动。扫描有界：跳过依赖与系统目录，深度 8、20 万条目上限，外加 8 秒时间预算，慢盘不会把内核拖死。",
  "impl":[{"c":"src/filemap.js 的 dirMap / bigFiles / recentFiles","n":"有界遍历 walk：SKIP 依赖 / 系统目录；MAX_ENTRIES 200000；TIME_BUDGET_MS 8000"},{"c":"secretary_files（op=map|big|recent）","n":"默认看 searchDirs，没配用工作区；返回 humanBytes 体积与 truncated 标记"},{"c":"实测","n":"工作区根：地图 36ms / 262 文件；大文件扫到 12.7G vdi、5.2G 7z、4.2G iso（8 秒内截断）"}],
  "src":"plugin/src/filemap.js 的 dirMap / bigFiles / recentFiles",
- "docs":["WORKLOG 2026-11-27 21:15–21:35","HANDOFF §1 文件地图"],"limit":"预算到了就截断，结果不是全量；大文件默认 50MB 起（min_mb 可调）。"},
+ "docs":["工作日志 2026-11-27 21:15–21:35","交接文档 §1 文件地图"],"limit":"预算到了就截断，结果不是全量；大文件默认 50MB 起（min_mb 可调）。"},
 
 "w-bigarchive":{"title":"大文件归档提议","short":"big 只提议 · apply_big 须 target + allowApply","layer":"worker","status":"done",
  "what":"按大小（可选按年龄）把大文件挑出来，能匹配扩展名规则的给出建议目标，匹配不上的 target=null 要自己指定。只提议、不动文件：真移动要 op=apply_big + 显式绝对 target，且配置 archive.allowApply=true，否则直接拒绝。跨盘移动算真移动，先看提议再执行。",
  "impl":[{"c":"src/archive.js 的 proposeBig","n":"复用 filemap 的有界扫描（8 秒预算、跳过系统目录）；默认 100MB / 30 条；返回 sizeHuman 与 target"},{"c":"secretary_archive op=big","n":"扫 watchDirs 或传 dirs；写 archive.scanned 事件"},{"c":"secretary_archive op=apply_big","n":"必须给绝对 target + paths；allowApply=false 时只回「先在配置里打开」"}],
  "src":"plugin/src/archive.js 的 proposeBig（执行仍是 applyArchive）",
- "docs":["WORKLOG 2026-11-27 21:33–21:45","HANDOFF §1 大文件归档提议"],"limit":"默认 allowApply=false：现在只能出提议；规则匹配不上时每次都要手填 target。"},
+ "docs":["工作日志 2026-11-27 21:33–21:45","交接文档 §1 大文件归档提议"],"limit":"默认 allowApply=false：现在只能出提议；规则匹配不上时每次都要手填 target。"},
 
 "w-assets":{"title":"模板 / 归档","short":"文档模板 · 归档默认只提议","layer":"worker","status":"done",
  "what":"模板：templates/*.md 放常用文档模板，secretary_templates 的 list / get 只读取用，不强制格式（上级要求常变）。归档：每小时扫 watchDirs，按扩展名规则（pdf / docx / xlsx…）挑 24h 以上的文件出候选，默认 allowApply=false 只提议不移动；确认后打开才会移动，目标模板支持 {workspace} / {ext} / {yyyy} / {mm}。两者都是主人侧（Relay）工具，工人白名单不放行。",
@@ -542,18 +542,18 @@ const DATA = /*DATA_START*/{
 "w-adopt":{"title":"adopt / seed 旧会话","short":"登记旧会话 · 或 seed 成新工人","layer":"worker","status":"done",
  "what":"secretary_adopt 可以把已有会话登记成某条线的工人：reuse 模式先做资格检查（不是工人预设默认拒绝，超 7 天附警告）；seed 模式读老会话历史生成一个全新工人会话，老会话只读不动。",
  "impl":[{"c":"secretary_adopt(op, session_id, lane_key, label, mode, force, backfill)","n":"op=register 登记 / op=release 注销；mode reuse / seed"},{"c":"src/adopt-policy.js 的 decideAdoptMode","n":"默认策略：工人预设且空闲→reuse，其它→seed（见 relay-sessioncat）"},{"c":"src/session-store.js","n":"读老会话多帧 zstd 日志；seed 只复制主人发言"},{"c":"seedMaxEvents","n":"默认 2000 条事件上限（v0.29+ 从 500 放宽）"}],
- "docs":["04 §24 v0.11 登记","04 §26 v0.13 seed","HANDOFF §5.1 会话登记 / 注销"],"limit":"seed 上限 2000 条事件，超大会话直接拒绝；复用任意预设会话属开发者模式（HANDOFF §5.1.1，force 未收紧）。",
+ "docs":["04 §24 v0.11 登记","04 §26 v0.13 seed","交接文档 §5.1 会话登记 / 注销"],"limit":"seed 上限 2000 条事件，超大会话直接拒绝；复用任意预设会话属开发者模式（交接文档 §5.1.1，force 未收紧）。",
  "next":"超大会话（>2000 条）的方案待定：截断摘要 / 分帧读取 / 只带最近上下文。"},
 
 "w-model":{"title":"模型 / 思考过程","short":"同一工人可切模型 · GLM 要开思考","layer":"worker","status":"done",
  "what":"模型由内核在派单时决定，落在工人会话上；切换模型不换工人——同一个工人会话里可以直接换（实测把任务切到 kimi-k3，request/header 显示 reason=change，会话没重建）。思考过程属于 provider 配置：GLM（zai）要在 DSH profile 里加 reasoning: high + compat.thinkingFormat: zai 才返回思考（ISS-004，已配置并验证）；Kimi 不用额外配置本来就有思考。usage 字段各家不同：GLM 报 cacheRead、Kimi 报 cacheWrite。",
  "impl":[{"c":"DSH profile cordis.patch.yml（zai）","n":"reasoning: high + compat: { thinkingFormat: zai }——智谱的思考参数是 thinking: { type }"},{"c":"DSH profile（qwen，11-23 修）","n":"compat: { supportsDeveloperRole: false }——千问不接受 developer 角色，不关就 400"},{"c":"agent.model.select","n":"同一工人会话内切模型，不重建会话，不写全局默认"},{"c":"usage：cacheRead / cacheWrite","n":"各家字段不同，DEV-003 成本表两个都要记"},{"c":"实测","n":"GLM-5.3 首次出现 reasoning block（129 字）；Kimi K3 切换后正常回复（reason=change）；千问补 compat 后不再 400"}],
- "docs":["11-模型接入与选择 §二 / §五","10-问题与待观察 ISS-004","WORKLOG 2026-11-21 15:36–15:48","WORKLOG 2026-11-23 20:28–20:53 qwen compat"],"limit":"思考过程 / 角色兼容都是 DSH provider 侧配置，不属于秘书内核；换机器 / 换用户要自己配一遍（配错就是 0 字 reasoning 或 400）。"},
+ "docs":["模型接入文档 §二 / §五","问题清单 ISS-004","工作日志 2026-11-21 15:36–15:48","工作日志 2026-11-23 20:28–20:53 qwen compat"],"limit":"思考过程 / 角色兼容都是 DSH provider 侧配置，不属于秘书内核；换机器 / 换用户要自己配一遍（配错就是 0 字 reasoning 或 400）。"},
 
 "w-prompt":{"title":"提示词 v3","short":"段式拼装 · 原文永不截断","layer":"worker","status":"done",
  "what":"工人提示词按段拼装（任务 / 工作区 / 项目作用域 / 输入文件 / 本线上下文 / 候选文件 / 背景 / 事实纪律 / 完成要求）；v0.27 修了截断 bug：任务原文与完成要求永不截断，预算只裁可选段，默认预算 700 → 4000 字，超过 30000 字直接报错而不是静默截断。",
  "impl":[{"c":"src/dispatch.js","n":"workerPromptMaxChars（默认 4000）/ workerPromptMaxFacts（默认 2）；HARD_MAX = 30000"},{"c":"【本地文件】段","n":"先 find / grep，给出 searchDirs，找不到再上网并注明"},{"c":"【事实纪律】段","n":"数据可追溯，无法核实写「待核」"}],
- "docs":["04 §32 v0.19 瘦身","04 §33 提示词 v3","10-问题与待观察 ISS-003 v0.27 截断修复"],"limit":"实测真实任务派单约 4000 字以内；长任务不再被静默截断，但超过 3 万字会直接报错。"},
+ "docs":["04 §32 v0.19 瘦身","04 §33 提示词 v3","问题清单 ISS-003 v0.27 截断修复"],"limit":"实测真实任务派单约 4000 字以内；长任务不再被静默截断，但超过 3 万字会直接报错。"},
 
 "w-sniff":{"title":"文件嗅探 & 渲染预算","short":"白名单找候选 · 渲染最多 3 次","layer":"worker","status":"partial",
  "what":"判定任务要读本地文件后，在白名单目录 searchDirs 里按「文件名与任务中文二元词重合度」找候选（限深度 3、最多 4000 个文件、跳过 node_modules/.git），取最多 6 个带日期注入提示词；文档 / 图片产物可渲染自检最多 3 次，纯文本不渲染。",
@@ -571,7 +571,7 @@ const DATA = /*DATA_START*/{
  "what":"一个 SQLite 文件（WAL）装事件账本与投影表；只有内核写，面板 / trace 只读；重启按事件回放重建投影。表结构随迭代迁移，当前 schema 21：v20 加共享黑板 board_posts，v21 给线加 model（一条线固定一个工人模型）。迁移只前向加列 / 加表。",
  "impl":[{"c":"src/db.js","n":"迁移 v1–v21：账本 / 任务 / 线 / 工具治理 / 工作区 / 模型列（v14）/ events.peer（v15）/ 来源会话与回灌（v16）/ 黑板（v20）/ 线模型（v21）"},{"c":"~/.dsh/secretary/secretary.db","n":"跟 DSH 数据同级，不被工作区整理误动（02 D8）"},{"c":"表 schema_meta / app_state","n":"schemaVersion 禁写回退；app_state 存开关与上次发送（v13）"}],
  "src":"plugin/src/db.js 的迁移 v20 / v21（board_posts、lanes.model）",
- "docs":["04 §2 表结构","02 D3 存储选型","04 §40 迁移 v13 app_state","04 §43 迁移 v16","HANDOFF §3 数据模型（schema 21）","plugin/src/db.js 的迁移 v20 / v21"],"limit":"迁移不可逆：回滚代码后新表仍存在（但不影响旧版本运行）。"},
+ "docs":["04 §2 表结构","02 D3 存储选型","04 §40 迁移 v13 app_state","04 §43 迁移 v16","交接文档 §3 数据模型（schema 21）","plugin/src/db.js 的迁移 v20 / v21"],"limit":"迁移不可逆：回滚代码后新表仍存在（但不影响旧版本运行）。"},
 
 "t-events":{"title":"events","short":"事件账本（append-only）","layer":"db","status":"done",
  "what":"唯一真相源：所有状态变化的第一手记录，只追加不修改，重启按 seq 回放。",
@@ -581,7 +581,7 @@ const DATA = /*DATA_START*/{
  "impl":[{"c":"status / kind / intent / priority / budget / parent_id","n":"状态机字段"},{"c":"workspace / origin / scope / scope_source / metrics","n":"v11/v12 新增工作区与任务来源；metrics 另存 item.metrics 事件防丢"},{"c":"model（v14）","n":"任务实际 / 指定的模型（provider/model）"},{"c":"source_session_id / notify（v16）","n":"来源 Relay 会话（回灌目标）与单任务回灌开关（默认 0）"}],"docs":["04 §2 workitems","04 §3 状态机","04 §31 / §33 / §41","04 §43 迁移 v16"]},
 "t-lanes":{"title":"lanes","short":"线：一个来源会话一个工人 · 线级模型","layer":"db","status":"done",
  "what":"记录每条线绑哪个工人会话、当前在跑哪单、空闲多久、这条线固定用哪个工人模型；看门狗据此回收会话与修复卡线。工人（前端 / 后端 / 代码审计 / QA / 研究汇总）就是带 label 与 model 的线。",
- "impl":[{"c":"key / session_id / status / last_used_at","n":"key = session:<id>@<工作区>；工人线 key = worker:<name>"},{"c":"model（v21）","n":"一条线固定一个工人模型（provider/model），派单时作为兜底优先级高于 topic"},{"c":"label / permission / review_mode / workspace","n":"工人名、权限档、验收模式、工作区"}],"src":"plugin/src/db.js 的迁移 v21（ALTER TABLE lanes ADD COLUMN model）","docs":["04 §23 v0.10","HANDOFF §5.2 工人与线级模型","plugin/src/db.js 迁移 v21"]},
+ "impl":[{"c":"key / session_id / status / last_used_at","n":"key = session:<id>@<工作区>；工人线 key = worker:<name>"},{"c":"model（v21）","n":"一条线固定一个工人模型（provider/model），派单时作为兜底优先级高于 topic"},{"c":"label / permission / review_mode / workspace","n":"工人名、权限档、验收模式、工作区"}],"src":"plugin/src/db.js 的迁移 v21（ALTER TABLE lanes ADD COLUMN model）","docs":["04 §23 v0.10","交接文档 §5.2 工人与线级模型","plugin/src/db.js 迁移 v21"]},
 "t-memories":{"title":"memories","short":"记忆（事实 / 画像 / 纪事）","layer":"db","status":"done",
  "what":"长期记忆：带来源、置信度、有效期与覆盖链；旧版本留痕但不注入。",
  "impl":[{"c":"type / key / text / tags / source_event / confidence","n":"type = profile / fact / episode / artifact"},{"c":"valid_from / valid_to / superseded_by / deleted_at","n":"可纠正、可遗忘"},{"c":"memories_fts（FTS5）","n":"全文检索"}],"docs":["04 §2 memories","04 §22 记忆事件"]},
@@ -607,12 +607,12 @@ const DATA = /*DATA_START*/{
  "what":"黑板贴子的落库：一条线一个视图，pinned 全局可见；只存文本与归属，不存已读状态（黑板不是消息队列）。按 (owner, lane, created_at) 建索引供按线读取。",
  "impl":[{"c":"id / owner_id / lane_id / workitem_id","n":"归属；lane_id 为空 = 全局贴；workitem_id 记是哪单贴的"},{"c":"kind / text / pinned","n":"kind ∈ note / fact / todo / decision / blocked；text ≤ 4000 字"},{"c":"created_at / updated_at","n":"排序用；删除调 removeBoard，删行不留副本"}],
  "src":"plugin/src/db.js 的迁移 v20（CREATE TABLE board_posts）+ plugin/src/board.js",
- "docs":["HANDOFF §3 数据模型（board_posts）","WORKLOG 2026-11-27 20:20–21:00"],"limit":"没有删除审计：removeBoard 直接删行，删掉的贴子只在调用方日志里留痕。"},
+ "docs":["交接文档 §3 数据模型（board_posts）","工作日志 2026-11-27 20:20–21:00"],"limit":"没有删除审计：removeBoard 直接删行，删掉的贴子只在调用方日志里留痕。"},
 
 "review":{"title":"外部架构评审","short":"报告已出 · 第一批 P0/P1 已修","layer":"meta","status":"partial",
  "what":"给外部评审模型（另一个 AI）的只读评审说明：硬性要求全量阅读所有文档 / 源码 / 测试 / 脚本，逐文件出「阅读覆盖清单」，报告只写 _review/ARCH-REVIEW-REPORT.md。报告已出（52KB），第一批 P0/P1 已落地：Relay 白名单改显式枚举、删除护栏补别名与审批、HTTP 写路径同源 + 415、审批语义 ask、模型隔离改 agent.model.select、部署回滚。第二批按 13 号文档的 P0/P1/P2 排。",
- "impl":[{"c":"ARCH-REVIEW-GUIDE.md","n":"硬性要求 / 环境事实 / 完整文件清单 / 12 个评审问题 / 已知限制 / 报告格式"},{"c":"_review/ARCH-REVIEW-REPORT.md","n":"报告（52KB）；唯一允许评审写入的文件"},{"c":"node plugin/tests/run.mjs","n":"允许评审跑只读单测（267 个，全通过）"},{"c":"04 §42 评审第一批修复","n":"安全边界 / 审批语义 / 模型隔离 / 部署回滚"}],
- "docs":["ARCH-REVIEW-GUIDE.md §0 硬性要求 / §5 评审问题","04 §42 评审第一批修复","13-任务编排与资源治理设计 P0/P1/P2 路线"],"limit":"剩余 P1/P2（工作组、跨机文件同步、面板可见性）还没做；评审结论要主人过一遍再排期。",
+ "impl":[{"c":"评审指南.md","n":"硬性要求 / 环境事实 / 完整文件清单 / 12 个评审问题 / 已知限制 / 报告格式"},{"c":"_review/ARCH-REVIEW-REPORT.md","n":"报告（52KB）；唯一允许评审写入的文件"},{"c":"node plugin/tests/run.mjs","n":"允许评审跑只读单测（267 个，全通过）"},{"c":"04 §42 评审第一批修复","n":"安全边界 / 审批语义 / 模型隔离 / 部署回滚"}],
+ "docs":["评审指南.md §0 硬性要求 / §5 评审问题","04 §42 评审第一批修复","编排设计文档 P0/P1/P2 路线"],"limit":"剩余 P1/P2（工作组、跨机文件同步、面板可见性）还没做；评审结论要主人过一遍再排期。",
  "next":"按 REPORT 里剩下的 P1/P2 与 13 号文档路线排第二轮；先看职责边界（index.js 已 3463 行 / 171KB）与状态一致性。"},
 
 "cross":{"title":"跨机同步","short":"单写多读 · 密钥不入库","layer":"cross","status":"done",
@@ -635,34 +635,34 @@ const DATA = /*DATA_START*/{
 
 "topo":{"title":"三机拓扑","short":"设计 / 生产 / 实验三区隔离","layer":"cross","status":"done",
  "what":"三台机器分工固定：家里 PC 是设计机（写代码、前端、Relay 入口，也是唯一写方）；办公机是工作机（VirtualBox 里跑日常文档与单位数据，常关机，数据不出机）；测试环境是云端实验机（只跑 Host 侧研究任务，不部署前端）。部署到测试环境必须走 lab-deploy 守门，设计 / 生产 / 实验三区隔离。",
- "impl":[{"c":"12-多机组网设计.md","n":"三机职责表与三区隔离原则"},{"c":"deploy/cloud-lab/LAB-SCHEDULE.md","n":"测试环境职责与 20:00–08:00 研究窗口"},{"c":"tools/lab-deploy.mjs","n":"只推 Host 侧（plugin/index.js + plugin/src），不推前端"}],
- "src":"12-多机组网设计.md、deploy/cloud-lab/LAB-SCHEDULE.md、tools/lab-deploy.mjs",
- "docs":["12-多机组网设计 §1 三机职责","HANDOFF §1 当前状态 / §8 部署规矩","WORKLOG 2026-11-27 21:00–21:12"],"limit":"办公机常关机（数据盘异地保存），远程任务要排队等开机；测试环境没有前端，改 client.js 它看不到。"},
+ "impl":[{"c":"多机组网文档.md","n":"三机职责表与三区隔离原则"},{"c":"deploy/cloud-lab/LAB-SCHEDULE.md","n":"测试环境职责与 20:00–08:00 研究窗口"},{"c":"tools/lab-deploy.mjs","n":"只推 Host 侧（plugin/index.js + plugin/src），不推前端"}],
+ "src":"多机组网文档.md、deploy/cloud-lab/LAB-SCHEDULE.md、tools/lab-deploy.mjs",
+ "docs":["多机组网文档 §1 三机职责","交接文档 §1 当前状态 / §8 部署规矩","工作日志 2026-11-27 21:00–21:12"],"limit":"办公机常关机（数据盘异地保存），远程任务要排队等开机；测试环境没有前端，改 client.js 它看不到。"},
 
 "m-home":{"title":"家里 PC（设计机）","short":"唯一写方 · 开发 + 前端 + Relay 入口","layer":"cross","status":"done",
  "what":"内核、SQLite、面板前端都在这一台：写代码、跑单测、开 Relay 会话派活，也是唯一能 push 私有仓与开源镜像的机器。设计机不接办公机真实数据。",
  "impl":[{"c":"DSH Host + dsh-secretary-core","n":"内核 / DB / 面板常驻，schema 21"},{"c":"plugin/tests/run.mjs","n":"单测基线 267（改动前必须全绿）"},{"c":"tools/preflight.mjs","n":"推之前扫个人路径 / 口令 / 内网地址，命中即退出码 1"}],
- "src":"HANDOFF §1 当前状态 / §8 开发部署规矩",
- "docs":["HANDOFF §1 / §8","12-多机组网设计 §1"],"limit":"所有写操作都压在这一台；它关机 = 系统停摆。"},
+ "src":"交接文档 §1 当前状态 / §8 开发部署规矩",
+ "docs":["交接文档 §1 / §8","多机组网文档 §1"],"limit":"所有写操作都压在这一台；它关机 = 系统停摆。"},
 
 "m-unit":{"title":"办公机（工作机 · VM）","short":"VirtualBox · 日常干活 · 常关机","layer":"cross","status":"done",
- "what":"办公机跑在 VirtualBox 里（VM 名 dshlinux），负责日常文档与单位本地数据；单位真实数据默认不出机，远程任务只拿任务描述与文件路径，文件读取在本地完成。常关机，推送前要先开机；改过 plugin/src/ 必须一起传，否则插件起不来。",
+ "what":"办公机跑在 VirtualBox 里（VM 名 实验虚拟机），负责日常文档与单位本地数据；单位真实数据默认不出机，远程任务只拿任务描述与文件路径，文件读取在本地完成。常关机，推送前要先开机；改过 plugin/src/ 必须一起传，否则插件起不来。",
  "impl":[{"c":"tools/vm-ssh.mjs","n":"SSH 进 VM 执行 / 传文件；凭据只从 VM_PASS / VM_KEY 读，不硬编码"},{"c":"deploy-go.sh","n":"备份 → 解包 → 单测 → 重启 → 核对 schema，失败自动回滚"}],
- "src":"HANDOFF §8 部署规矩、09-办公机更新流程.md、deploy/deploy-go.sh",
- "docs":["HANDOFF §1 / §8","09-办公机更新流程"],"limit":"常关机 + VM 重启后几分钟内 SSH 偶发握手超时，vm-ssh 没有自动重试。"},
+ "src":"交接文档 §8 部署规矩、09-办公机更新流程.md、deploy/deploy-go.sh",
+ "docs":["交接文档 §1 / §8","09-办公机更新流程"],"limit":"常关机 + VM 重启后几分钟内 SSH 偶发握手超时，vm-ssh 没有自动重试。"},
 
 "m-lab":{"title":"测试环境（实验机）","short":"只有 Host 侧 · 不部署前端 · 忙时拒绝部署","layer":"cross","status":"done",
  "what":"云端实验机只跑 Host 侧（plugin/index.js + plugin/src）：研究任务、批量实验、自动改进流水线。它没有面板前端，所以改 client.js 不要指望在测试环境看到效果；部署要走 tools/lab-deploy.mjs 的守门，20:00–08:00 是研究窗口，尽量白天推。",
  "impl":[{"c":"tools/lab-ssh.mjs","n":"SSH 通道；地址与凭据走环境变量，不进仓库"},{"c":"tools/lab-deploy.mjs","n":"只打包 plugin/index.js + plugin/src；解包后 node --check，再重启复核 /status"}],
  "src":"tools/lab-deploy.mjs、deploy/cloud-lab/LAB-SCHEDULE.md",
- "docs":["HANDOFF §1 / §8","deploy/PUSH-PROCESS.md §7"],"limit":"没有前端、只有 Host 侧；研究窗口几乎一直忙，部署窗口要给足。"},
+ "docs":["交接文档 §1 / §8","deploy/PUSH-PROCESS.md §7"],"limit":"没有前端、只有 Host 侧；研究窗口几乎一直忙，部署窗口要给足。"},
 
 "x-labdeploy":{"title":"部署守卫（lab-deploy）","short":"忙就拒绝（exit 2）· 只推 Host 侧","layer":"cross","status":"done",
  "what":"部署前先读测试环境 /secretary/v1/panel：把 running / submitted / waiting_human 三类在办都列出来；其中有 running 就拒绝部署（退出码 2），因为重启 web 会打断研究。--check 只看不推，--force 强行推（危险）。闲了才备份 → 推 Host 侧 → 重启 → 复核 status。",
  "impl":[{"c":"tools/lab-deploy.mjs","n":"读 /panel.active；running 且没 --force → 打印拒绝并 exit 2；--check 只判断不推"},{"c":"只推 Host 侧","n":"tar 成员只有 plugin/index.js 与 plugin/src：测试环境没有前端"},{"c":"部署后自检","n":"解包后 node --check plugin/index.js，再 pkill -u lab 起 dsh web，轮询 /status 直到起来"}],
  "src":"tools/lab-deploy.mjs（守门与部署主流程）",
- "docs":["WORKLOG 2026-11-27 21:00–21:12","deploy/PUSH-PROCESS.md §7","deploy/cloud-lab/LAB-SCHEDULE.md"],
- "limit":"代码里真正拦的只有 running；submitted / waiting_human 只列出来不拦（WORKLOG 的表述比实现宽），要不要收紧看主人。"}
+ "docs":["工作日志 2026-11-27 21:00–21:12","deploy/PUSH-PROCESS.md §7","deploy/cloud-lab/LAB-SCHEDULE.md"],
+ "limit":"代码里真正拦的只有 running；submitted / waiting_human 只列出来不拦（工作日志 的表述比实现宽），要不要收紧看主人。"}
 },
 
 "layout":{
@@ -682,32 +682,32 @@ const DATA = /*DATA_START*/{
  "right":["workitems / lanes / sessions / board_posts 都是事件的投影，可重建","迁移 v1–v21 · schema 21 · 出处：plugin/src/db.js"]},
 "pin":["review"],
 "cross":{"id":"cross","steps":["x-home","x-snap","x-repo","x-unit"],"arrows":["导出快照","提交密文","pull 导入"]},
-"topo":{"id":"topo","tag":"2026-11-29","sub":"三台机器各管一段：设计（家里）/ 生产（办公机 VM）/ 实验（云）三区隔离；只有家里是写方。","note":"测试环境有 running 就拒绝部署（exit 2）","steps":["m-home","m-unit","m-lab"],"arrows":["开机 + 同步","lab-deploy.mjs"],"chips":["x-labdeploy"],"foot":"部署守卫出处：tools/lab-deploy.mjs（忙就拒绝、只推 Host 侧）；拓扑出处：12-多机组网设计.md、deploy/cloud-lab/LAB-SCHEDULE.md"}
+"topo":{"id":"topo","tag":"2026-11-29","sub":"三台机器各管一段：设计（家里）/ 生产（办公机 VM）/ 实验（云）三区隔离；只有家里是写方。","note":"测试环境有 running 就拒绝部署（exit 2）","steps":["m-home","m-unit","m-lab"],"arrows":["开机 + 同步","lab-deploy.mjs"],"chips":["x-labdeploy"],"foot":"部署守卫出处：tools/lab-deploy.mjs（忙就拒绝、只推 Host 侧）；拓扑出处：多机组网文档.md、deploy/cloud-lab/LAB-SCHEDULE.md"}
 },
 
 "next":[
-{"tag":"模型","t":"DEV-001 模型效果记录表：任务 → 模型 → 效果","why":"现在能给工人指定模型，但「哪个模型擅长哪类活」还没有数据：一次任务用了哪个模型、多少 tokens、多久、有没有返工，账本里只记了模型名。","plan":"从 worker 会话的 assistant/message.usage（input / output tokens）+ workitems 账本 + 同文件短期返工检测攒数据；先在 /panel 或复盘报告里出「模型效果」区块，只记录不判断。","ref":"10-问题与待观察 DEV-001"},
-{"tag":"模型","t":"DEV-002 其他 provider 接入（GLM / Kimi 已验）","why":"DeepSeek 官方 / 账号、GLM（zai 7 个）、Kimi（moonshotai-cn 4 个）已接，共 15 个可路由；其余模型由主人先摸清各家 baseURL / 鉴权 / 协议。","plan":"DSH 侧加 provider 配置（密钥走 apiKeyEnv），秘书内核不用改；接进来后调 secretary_models 确认，再按任务类型试配。","ref":"11-模型接入与选择 §一 · 10 DEV-002"},
-{"tag":"模型","t":"DEV-003 成本单价表（用户自填）","why":"DSH 模型目录不含价格，只能用户自己维护单价；各家 usage 字段还不一样（GLM cacheRead、Kimi cacheWrite）。","plan":"配置里加每百万 token 单价（输入 / 输出 / 缓存分开），按任务与月份汇总；先依赖 DEV-001 的 token 统计。","ref":"10-问题与待观察 DEV-003 · 11 §五"},
-{"tag":"模型","t":"DEV-004 媒体工具路由（图片 / 视频 / 语音）","why":"媒体模型不是文本 Agent：不该塞进「工人模型」按 topic 选，而应作为工具 / provider 单独接。","plan":"按能力接成工具（图片生成 / 视频 / 语音），单独评估效果与成本，先不混进 workerModel。","ref":"10-问题与待观察 DEV-004"},
-{"tag":"观察","t":"ISS-001 工作流分线（focus 误伤）继续观察","why":"同一 relay 会话里说「让刚才那个人再检查一下」，因为任务文本里有绝对路径，focus 把 /工作日志 当成新工作流，结果起了新工人（2026-11-20 实例）。","plan":"先不改：用 lane.routed 攒 20+ 条样本 / 3–5 天，统计拆线率与误拆率；备选 A 默认粘住 + focus 只记诊断（推荐）、B focus 与 topic 都不同才拆、C 只保留显式 worker=new。","ref":"10-问题与待观察 ISS-001"},
-{"tag":"观察","t":"ISS-002 Relay 重复调用同一工具","why":"2026-11-20 20:31–20:33 relay 会话里出现「重复调用同一工具、参数相同」的系统提醒；结果没受影响，但浪费步骤。","plan":"下次看 relay 日志统计重复次数；若频繁，加节流或改等待方式（等结果而不是轮询）。","ref":"10-问题与待观察 ISS-002"},
+{"tag":"模型","t":"DEV-001 模型效果记录表：任务 → 模型 → 效果","why":"现在能给工人指定模型，但「哪个模型擅长哪类活」还没有数据：一次任务用了哪个模型、多少 tokens、多久、有没有返工，账本里只记了模型名。","plan":"从 worker 会话的 assistant/message.usage（input / output tokens）+ workitems 账本 + 同文件短期返工检测攒数据；先在 /panel 或复盘报告里出「模型效果」区块，只记录不判断。","ref":"问题清单 DEV-001"},
+{"tag":"模型","t":"DEV-002 其他 provider 接入（GLM / Kimi 已验）","why":"DeepSeek 官方 / 账号、GLM（zai 7 个）、Kimi（moonshotai-cn 4 个）已接，共 15 个可路由；其余模型由主人先摸清各家 baseURL / 鉴权 / 协议。","plan":"DSH 侧加 provider 配置（密钥走 apiKeyEnv），秘书内核不用改；接进来后调 secretary_models 确认，再按任务类型试配。","ref":"模型接入文档 §一 · 10 DEV-002"},
+{"tag":"模型","t":"DEV-003 成本单价表（用户自填）","why":"DSH 模型目录不含价格，只能用户自己维护单价；各家 usage 字段还不一样（GLM cacheRead、Kimi cacheWrite）。","plan":"配置里加每百万 token 单价（输入 / 输出 / 缓存分开），按任务与月份汇总；先依赖 DEV-001 的 token 统计。","ref":"问题清单 DEV-003 · 11 §五"},
+{"tag":"模型","t":"DEV-004 媒体工具路由（图片 / 视频 / 语音）","why":"媒体模型不是文本 Agent：不该塞进「工人模型」按 topic 选，而应作为工具 / provider 单独接。","plan":"按能力接成工具（图片生成 / 视频 / 语音），单独评估效果与成本，先不混进 workerModel。","ref":"问题清单 DEV-004"},
+{"tag":"观察","t":"ISS-001 工作流分线（focus 误伤）继续观察","why":"同一 relay 会话里说「让刚才那个人再检查一下」，因为任务文本里有绝对路径，focus 把 /工作日志 当成新工作流，结果起了新工人（2026-11-20 实例）。","plan":"先不改：用 lane.routed 攒 20+ 条样本 / 3–5 天，统计拆线率与误拆率；备选 A 默认粘住 + focus 只记诊断（推荐）、B focus 与 topic 都不同才拆、C 只保留显式 worker=new。","ref":"问题清单 ISS-001"},
+{"tag":"观察","t":"ISS-002 Relay 重复调用同一工具","why":"2026-11-20 20:31–20:33 relay 会话里出现「重复调用同一工具、参数相同」的系统提醒；结果没受影响，但浪费步骤。","plan":"下次看 relay 日志统计重复次数；若频繁，加节流或改等待方式（等结果而不是轮询）。","ref":"问题清单 ISS-002"},
 {"tag":"安全","t":"删除护栏：按任务累计删除数","why":"删除护栏 v0.22 上线、v0.23 修了 cd 解析：单条命令超过 50 个文件转审批，工作区外 / 根目录 / 通配直接拒。但阈值是按「单条命令」算的，多次小删除仍能绕过。","plan":"在 workitem 维度累计每次 file.deleted 的数量，超过阈值同样拦一次、转审批；补一条累计规则的单测。","ref":"04 §36 / §37 已知缺口"},
 {"tag":"安全","t":"附件入场快照 · 出站交付单","why":"外部通道里文字指令和附件不是同一条原子消息，可能出现「任务先派、附件后到」或源文件被移走。","plan":"附件路径复制到 attachments/<sha256> 后再进任务（inputs 只存内核副本）；outbox 每条带 files[{path,sha256}]，文本与文件分开 ack、分开重试。","ref":"04 §19 处理方案 1 / 3"},
 {"tag":"平台依赖","t":"GUI 会话挂到工作区","why":"任务工作区（v0.18）已让工人落到指定目录，但会话在 GUI 里仍归「未分组」——DSH 目前没有公开的 workspace attach 接口。","plan":"等 DSH 平台支持；期间可以做的变通：按 @工作区 后缀归档 / 在面板里按工作区分组，减少找会话的成本。","ref":"04 §31 遗留"},
 {"tag":"体验","t":"语言服务：先灰度再默认开","why":"语言服务骨架已接在 outbox 之前（只改写、不加事实，失败回退原文），但 language.enabled 默认 false，现在发出去的是工人原文。","plan":"先在直连通道（GUI / HTTP）样本上观察：改写是否引事实、是否超时；稳定后按通道灰度到默认开启。","ref":"04 §32 语言服务骨架"},
 {"tag":"质量","t":"候选文件过滤：排除本任务产物","why":"文件嗅探会在白名单目录里按词重合度找候选，可能把上次生成的产物（如 示例提交/*.docx）当输入又读一遍。","plan":"注入候选时排除本任务 / 本线已产出的路径（artifacts 表），并给候选加「本任务产物」标记。","ref":"04 §34 已知小问题"},
 {"tag":"自动化","t":"归档：确认候选后打开 allowApply 试点","why":"归档已上线但默认只提议不移动（allowApply=false）：每小时扫 watchDirs，按扩展名规则挑 24h 以上的文件出候选。候选质量还没让主人确认过。","plan":"先让主人看几轮候选清单，确认规则准确后再打开试点（限定 watchDirs 与规则），移动留日志、可回滚。","ref":"04 §40 v0.26 归档"},
-{"tag":"兼容","t":"旧会话 seed：超 2000 条怎么办","why":"seed 模式把老会话历史复制进新工人会话，上限 seedMaxEvents 已从 500 放宽到 2000 条，超大会话仍直接拒绝；seed 只复制主人发言（助手消息会触发 DSH settlement 校验）。","plan":"三个候选方向：只带最近 N 轮 + 摘要、分帧流式读取后压缩、或按「只带与本任务相关片段」检索式注入。","ref":"HANDOFF §5.1 · 04 §26 v0.13 seed 上限"},
+{"tag":"兼容","t":"旧会话 seed：超 2000 条怎么办","why":"seed 模式把老会话历史复制进新工人会话，上限 seedMaxEvents 已从 500 放宽到 2000 条，超大会话仍直接拒绝；seed 只复制主人发言（助手消息会触发 DSH settlement 校验）。","plan":"三个候选方向：只带最近 N 轮 + 摘要、分帧流式读取后压缩、或按「只带与本任务相关片段」检索式注入。","ref":"交接文档 §5.1 · 04 §26 v0.13 seed 上限"},
 {"tag":"入口","t":"微信 / PWA 入口待接入","why":"入口适配只做了 GUI 与 HTTP；微信受小号设备风控影响（旧 wechat-gateway 因此暂停），PWA 还没开始。","plan":"先做 ChannelAdapter 的第二个实现（mock → PWA，鉴权复用进程 token）；微信等风控条件具备再接，接之前先把 IM 投递端点限定 loopback。","ref":"02 D1 主入口顺序 · 06 入口契约 · 01 现状盘点"},
 {"tag":"安全","t":"取消要能真正中断工人（abort 接口）","why":"取消现在只拦「下一次工具调用」：事故里工人 A 被取消后还继续跑了 5 分钟、提权改 hosts，最后 work_finish 被状态机拒绝才发现任务已取消。正在进行的模型生成或单条长命令拦不住。","plan":"等 DSH agent 层提供 abort / cancel 接口后接上：取消即停生成、杀当前命令；在那之前，取消先给工人发「立即停止」，再靠下一次调用守卫兜底，并把这个缺口写进验收清单。","ref":"04 §21.1 遗留 · src/protected.js"},
-{"tag":"观察","t":"异步派单后的任务依赖（T1 完成再派 T2）","why":"异步之后 Relay 回完「已派出」就结束这一轮：真实双工人任务里 T1 完成 19:38:44，T2 却是 19:42:36 主人再推一句才派——依赖关系没有进账本。","plan":"两个候选：create_task 支持 depends_on（父任务 done 才放行 queued），或主人在场时让 Relay 显式 wait；先用几天样本看「后一单依赖前一单」的占比再定。","ref":"04 §43 异步派单 · WORKLOG 2026-11-23 19:36–19:46"},
+{"tag":"观察","t":"异步派单后的任务依赖（T1 完成再派 T2）","why":"异步之后 Relay 回完「已派出」就结束这一轮：真实双工人任务里 T1 完成 19:38:44，T2 却是 19:42:36 主人再推一句才派——依赖关系没有进账本。","plan":"两个候选：create_task 支持 depends_on（父任务 done 才放行 queued），或主人在场时让 Relay 显式 wait；先用几天样本看「后一单依赖前一单」的占比再定。","ref":"04 §43 异步派单 · 工作日志 2026-11-23 19:36–19:46"},
 {"tag":"观察","t":"派单去重阈值会不会误合并","why":"去重是纯规则：同工作区 + 文本相似度 ≥0.85 就复用旧单（短于 12 字不判）。「差不多但确实不一样」的需求会被并到在办任务上，只在返回值里说 reused，没有二次确认。","plan":"攒样本统计 reused 命中率与误合并率（复用后主人又 force 重派的次数）；误伤多就提高阈值，或改成「先建议复用、让 Relay 问一句再定」。","ref":"src/dedupe.js · plugin/tests/unit/dedupe.test.mjs"},
-{"tag":"兼容","t":"provider 角色 / 参数兼容位（qwen 已修）","why":"各家 provider 对角色名和参数的支持不一致：qwen 不接受 developer 角色（compat.supportsDeveloperRole=false 才不 400），GLM 的思考参数是 thinking:{type}，通义万相只能传 size+duration。每接一家都可能踩新的兼容坑。","plan":"把已知兼容位整理成 provider → compat 映射表（写进 11 号文档）；新接 provider 先跑「最小任务冒烟 + 400 检查」。这些都在 DSH profile，不进秘书内核。","ref":"11-模型接入与选择 · WORKLOG 2026-11-23 20:28–20:53"},
-{"tag":"自动化","t":"P2-3 跨机文件同步（sync-files.mjs）","why":"跨机只同步了记忆与人设：产物、模板、报告还留在各自机器上；测试环境跑完的报告要人工拷，办公机也拿不到家里新写的文档。","plan":"写 tools/sync-files.mjs：按清单推 / 拉产物，带 sha256 校验、默认 dry-run；只同步产物，不碰凭据与 DB。先在家里 ↔ 办公机试，测试环境只拉不推。","ref":"HANDOFF §9 P2-3"},
-{"tag":"自动化","t":"P2-2 工人工作组（一条线多工人）","why":"现在只有「线 + 黑板」：一条线一个工人串行。复杂任务要拆给多人并行时，没地方表达「组长拆活 → 组员干 → 黑板同步 → 组长汇总」。","plan":"先在黑板用 kind=task 的派工条 + parent 字段试点，让组长把子活贴板、组员认领；跑通再考虑正式的表（工作组 / 成员 / 汇总）。","ref":"HANDOFF §9 P2-2 · 13-任务编排与资源治理设计"},
-{"tag":"体验","t":"面板：黑板发帖入口 + 告警可点","why":"黑板只能工人贴（缺 POST /board 与输入框），告警条只能看不能跳；任务树 / 泳道的条目也还不能点开 trace。","plan":"后端加 POST /secretary/v1/board（一行路由 + postBoard）+ 面板输入框；告警带 workitemId 点击跳到任务树并展开 trace；视图错误别静默 null，改成一行红字。","ref":"HANDOFF §6.3 建议下一步"},
-{"tag":"评审","t":"外部架构评审：第二轮 P1/P2","why":"报告已出（52KB），第一批 P0/P1 已落地；剩下的是职责边界（index.js 3463 行 / 171KB）、工作组、跨机文件同步、面板可见性与失败恢复细节。","plan":"按 _review/ARCH-REVIEW-REPORT.md 的 P1/P2 与 13 号文档路线排第二轮，先动职责边界与状态一致性；每项都先补单测再改。","ref":"_review/ARCH-REVIEW-REPORT.md · 13-任务编排与资源治理设计"}
+{"tag":"兼容","t":"provider 角色 / 参数兼容位（qwen 已修）","why":"各家 provider 对角色名和参数的支持不一致：qwen 不接受 developer 角色（compat.supportsDeveloperRole=false 才不 400），GLM 的思考参数是 thinking:{type}，通义万相只能传 size+duration。每接一家都可能踩新的兼容坑。","plan":"把已知兼容位整理成 provider → compat 映射表（写进 11 号文档）；新接 provider 先跑「最小任务冒烟 + 400 检查」。这些都在 DSH profile，不进秘书内核。","ref":"模型接入文档 · 工作日志 2026-11-23 20:28–20:53"},
+{"tag":"自动化","t":"P2-3 跨机文件同步（sync-files.mjs）","why":"跨机只同步了记忆与人设：产物、模板、报告还留在各自机器上；测试环境跑完的报告要人工拷，办公机也拿不到家里新写的文档。","plan":"写 tools/sync-files.mjs：按清单推 / 拉产物，带 sha256 校验、默认 dry-run；只同步产物，不碰凭据与 DB。先在家里 ↔ 办公机试，测试环境只拉不推。","ref":"交接文档 §9 P2-3"},
+{"tag":"自动化","t":"P2-2 工人工作组（一条线多工人）","why":"现在只有「线 + 黑板」：一条线一个工人串行。复杂任务要拆给多人并行时，没地方表达「组长拆活 → 组员干 → 黑板同步 → 组长汇总」。","plan":"先在黑板用 kind=task 的派工条 + parent 字段试点，让组长把子活贴板、组员认领；跑通再考虑正式的表（工作组 / 成员 / 汇总）。","ref":"交接文档 §9 P2-2 · 编排设计文档"},
+{"tag":"体验","t":"面板：黑板发帖入口 + 告警可点","why":"黑板只能工人贴（缺 POST /board 与输入框），告警条只能看不能跳；任务树 / 泳道的条目也还不能点开 trace。","plan":"后端加 POST /secretary/v1/board（一行路由 + postBoard）+ 面板输入框；告警带 workitemId 点击跳到任务树并展开 trace；视图错误别静默 null，改成一行红字。","ref":"交接文档 §6.3 建议下一步"},
+{"tag":"评审","t":"外部架构评审：第二轮 P1/P2","why":"报告已出（52KB），第一批 P0/P1 已落地；剩下的是职责边界（index.js 3463 行 / 171KB）、工作组、跨机文件同步、面板可见性与失败恢复细节。","plan":"按 _review/ARCH-REVIEW-REPORT.md 的 P1/P2 与 13 号文档路线排第二轮，先动职责边界与状态一致性；每项都先补单测再改。","ref":"_review/ARCH-REVIEW-REPORT.md · 编排设计文档"}
 ],
 "paused":["打印 / 扫描：物理设备，先放一放","多用户：只留 owner_id 缝（D14）","情绪层：v0 不加（D16）","自动选模型：接口留好了（workerModelAuto.enabled=false），等 DEV-001 有数据再定策略"]
 }/*DATA_END*/;
@@ -952,7 +952,7 @@ const DATA = /*DATA_START*/{
       var b = el("button", "chip");
       b.dataset.node = id;
       b.title = n.title + "（只读说明）";
-      b.textContent = n.title + " · ARCH-REVIEW-GUIDE.md";
+      b.textContent = n.title + " · 评审指南.md";
       box.appendChild(b);
     });
   }
