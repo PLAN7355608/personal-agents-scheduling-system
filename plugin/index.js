@@ -36,7 +36,7 @@ import { ack as outboxAck, enqueue as outboxEnqueue, listPending as outboxList, 
 import { agentSessionId, buildWorkerToolEvent, redactText, toolNameOf } from './src/worker-trace.js'
 import { checkWorkerOwnership, resolveWorkerScope } from './src/worker-scope.js'
 import { normalizeWorkerPermission } from './src/guard.js'
-import { evaluateGuard, planDispatch } from './src/orchestration.js'
+import { evaluateGuard, guardFallbackDecision, planDispatch } from './src/orchestration.js'
 import { resolveDbPath, resolveWorkspaceRoot } from './src/paths.js'
 import {
   adoptSession, claimLane, ensureLane, findLaneRef, focusFromText, getLaneById, laneContext as laneRecentContext, laneKeyFor, listLanes, setLaneMeta,
@@ -94,6 +94,9 @@ const DEFAULTS = {
   workerPermissionPreset: 'workspace-write',
   // 内核级权限上限：任何来源（工具/HTTP/定时）请求更高档都会被降级并记事件
   maxWorkerPermission: 'workspace-write',
+  // 守卫异常时的兜底：默认放行（保持旧行为）；开启后只对指定权限档 fail-closed
+  guardFailClosed: false,
+  guardFailClosedTiers: ['danger-full-access'],
   // 工作区白名单：空 = 只允许 workspaceRoot 及其子目录
   allowedWorkspaces: [],
   workerApprovalPolicy: 'ask',
@@ -2579,6 +2582,25 @@ export function apply(ctx, config) {
   // 这个回调只做 I/O（读库/写租约/建申请/审计事件）与日志。异常时放行（fail-open），与抽取前行为一致。
   ctx.effect(() => {
     const dispose = ctx.tools.guard((exec) => {
+      // fail-closed 兜底上下文：先算好，守卫抛错时也能判断「是不是工人/Relay、什么权限档」
+      let fallbackCtx = { isWorker: false, isRelay: false, permission: null }
+      try {
+        const sid0 = agentSessionId(exec)
+        if (sid0) {
+          const r0 = db.prepare("SELECT workitem_id FROM sessions WHERE id = ? AND role = 'worker' ORDER BY rowid DESC LIMIT 1").get(sid0)
+          if (r0) {
+            fallbackCtx.isWorker = true
+            if (r0.workitem_id) {
+              const w0 = getWorkItem(db, r0.workitem_id)
+              fallbackCtx.permission = (w0 && w0.permission) || null
+            }
+          }
+          const ap0 = svc(ctx, 'agentPresets')
+          const sess0 = exec && exec.agent && exec.agent.session
+          const preset0 = ap0 && sess0 && typeof ap0.presetForSession === 'function' ? ap0.presetForSession(sess0) : null
+          fallbackCtx.isRelay = preset0 === cfg.relayPreset
+        }
+      } catch { /* 兜底上下文算不出来就按非工人处理 */ }
       try {
         const name = toolNameOf(exec)
         const sid = agentSessionId(exec)
@@ -2679,7 +2701,25 @@ export function apply(ctx, config) {
           log('删除放行：count=' + decision.audit.count + ' bytes=' + decision.audit.bytes)
         }
         return undefined
-      } catch {
+      } catch (err) {
+        // 守卫自身异常：默认仍然放行（fail-open），避免守卫 bug 把主人自己的会话锁死；
+        // 开了 guardFailClosed 且命中灰度权限档时，工人/Relay 会话改成拒绝并留痕。
+        try {
+          state.guardErrors = (state.guardErrors || 0) + 1
+          const fb = guardFallbackDecision({
+            enabled: cfg.guardFailClosed === true,
+            tiers: cfg.guardFailClosedTiers,
+            context: fallbackCtx,
+            error: err,
+          })
+          try {
+            let tool = null
+            try { tool = toolNameOf(exec) } catch { tool = null }
+            appendEvent(db, { type: EVENT_TYPE.GUARD_ERROR, ownerId: cfg.ownerId, actor: ACTOR.KERNEL, payload: { tool, deny: !!fb.deny, reason: fb.reason, error: String((err && err.message) || err).slice(0, 300) } })
+          } catch { /* 事件写不了不影响结论 */ }
+          log('守卫异常：' + describeError(err) + ' → ' + (fb.deny ? '拒绝（fail-closed 灰度）' : '放行（fail-open）'))
+          if (fb.deny) return fb.message
+        } catch { /* 兜底逻辑自己挂了就照旧放行 */ }
         return undefined
       }
     })
@@ -2947,7 +2987,7 @@ export function apply(ctx, config) {
 
             let body
             if (path === '/status' || path === '/') {
-              body = { ok: true, dbPath: cfg.dbPath, schemaVersion: getSchemaVersion(db), events: countEvents(db), counts: summaryCounts(db), lastError: state.lastError, startedAt: state.startedAt, clientHalf: clientHalfInfo(), reporter: deliveryBudget(db, { ownerId: cfg.ownerId, budget: cfg.reporter.dailyL3Budget }), outbox: outboxSummary(), hardware: state.hardware, resources: { sample: state.sample, plan: state.plan, concurrency: state.concurrency.current, overloaded: state.overloaded }, schedules: listSchedules(db, { limit: 10 }).length }
+              body = { ok: true, dbPath: cfg.dbPath, schemaVersion: getSchemaVersion(db), events: countEvents(db), counts: summaryCounts(db), lastError: state.lastError, guardErrors: Number(state.guardErrors || 0), startedAt: state.startedAt, clientHalf: clientHalfInfo(), reporter: deliveryBudget(db, { ownerId: cfg.ownerId, budget: cfg.reporter.dailyL3Budget }), outbox: outboxSummary(), hardware: state.hardware, resources: { sample: state.sample, plan: state.plan, concurrency: state.concurrency.current, overloaded: state.overloaded }, schedules: listSchedules(db, { limit: 10 }).length }
             } else if (path === '/tree') {
               // 任务树 + 线时间条：给面板/看板画泳道与 outline，纯数据
               const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit')) || 200))
@@ -3405,6 +3445,7 @@ export function apply(ctx, config) {
 }
 
 export { DELIVERY_LEVEL }
+
 
 
 

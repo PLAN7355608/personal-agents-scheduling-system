@@ -111,3 +111,34 @@ function evaluateCommonChecks({ name, args, isRelay }) {
   }
   return { verdict: 'allow' }
 }
+
+/**
+ * 守卫异常时的兜底（fail-closed 灰度）：
+ * 正常情况下守卫内部出错就放行（fail-open），避免误伤主人自己的会话；
+ * 但工人/Relay 会话在「危险权限档」下出错时放行代价太大，改成拒绝并要求人工确认。
+ *
+ * 灰度方式：enabled 默认 false；tiers 默认只覆盖 danger-full-access。
+ * 非工人/非 Relay 会话永远放行——主人自己的会话不能被守卫 bug 锁死。
+ */
+export function guardFallbackDecision({
+  enabled = false,
+  tiers = ['danger-full-access'],
+  context = null,
+  error = null,
+} = {}) {
+  if (!enabled) return { deny: false, reason: 'fail-closed 未开启' }
+  const ctx = context || {}
+  if (!ctx.isWorker && !ctx.isRelay) return { deny: false, reason: '非工人/Relay 会话，照常放行' }
+  const list = Array.isArray(tiers) ? tiers.map(String) : []
+  const permission = String(ctx.permission || '')
+  if (list.length && !list.includes(permission)) {
+    return { deny: false, reason: '权限档 ' + (permission || '(未知)') + ' 不在灰度范围 ' + list.join('/') }
+  }
+  return {
+    deny: true,
+    reason: '守卫判定异常（fail-closed 灰度：' + (permission || '未知档') + '）',
+    message: '工具守卫判定异常，已按 fail-closed 拒绝这次调用（不是你的错）。' +
+      '请先把要做的事写进 secretary_work_fail 的说明，等主人看过日志再继续；' +
+      '错误：' + String((error && error.message) || error || '').slice(0, 200),
+  }
+}

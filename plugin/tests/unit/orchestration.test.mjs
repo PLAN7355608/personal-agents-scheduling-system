@@ -9,7 +9,7 @@ import { appendEvent } from '../../src/events.js'
 import { createWorkItem, finishWorkItem, getWorkItem, transition } from '../../src/workitems.js'
 import { claimLane, ensureLane, getLaneById, nextQueuedOnLane, releaseLane, repairStuckLanes } from '../../src/lanes.js'
 import { decideAdmission } from '../../src/resources.js'
-import { evaluateGuard, planDispatch, STOP_STATUSES } from '../../src/orchestration.js'
+import { evaluateGuard, guardFallbackDecision, planDispatch, STOP_STATUSES } from '../../src/orchestration.js'
 import { findTimedOutRunning } from '../../src/recovery.js'
 import { EVENT_TYPE } from '../../src/types.js'
 
@@ -185,4 +185,30 @@ test('看门狗超时：running 无活动 → 判超时 → blocked+needsHuman �
   appendEvent(db, { type: EVENT_TYPE.WORKER_TOOL, ownerId: 'owner', workitemId: item.id, sessionId: 'w-dead', actor: 'worker', payload: { tool: 'read' } })
   assert.equal(findTimedOutRunning(db, Date.now() - timeoutMs).length, 0)
   db.close()
+})
+
+test('守卫 fail-closed 灰度：默认关闭时永远放行（保持旧行为）', () => {
+  const fb = guardFallbackDecision({ enabled: false, context: { isWorker: true, permission: 'danger-full-access' }, error: new Error('db boom') })
+  assert.equal(fb.deny, false)
+})
+
+test('守卫 fail-closed 灰度：工人 + danger 档命中时拒绝，并给出可读原因', () => {
+  const fb = guardFallbackDecision({ enabled: true, context: { isWorker: true, permission: 'danger-full-access' }, error: new Error('db boom') })
+  assert.equal(fb.deny, true)
+  assert.match(fb.message, /fail-closed/)
+  assert.match(fb.message, /db boom/)
+})
+
+test('守卫 fail-closed 灰度：不在灰度档（workspace-write）时仍放行，可自定义灰度档', () => {
+  const fb = guardFallbackDecision({ enabled: true, context: { isWorker: true, permission: 'workspace-write' }, error: new Error('x') })
+  assert.equal(fb.deny, false)
+  const custom = guardFallbackDecision({ enabled: true, tiers: ['workspace-write'], context: { isWorker: true, permission: 'workspace-write' } })
+  assert.equal(custom.deny, true)
+})
+
+test('守卫 fail-closed 灰度：主人自己的会话永远不被锁死；Relay 纳入保护', () => {
+  const owner = guardFallbackDecision({ enabled: true, context: { isWorker: false, isRelay: false, permission: 'danger-full-access' }, error: new Error('x') })
+  assert.equal(owner.deny, false)
+  const relay = guardFallbackDecision({ enabled: true, context: { isRelay: true, permission: 'danger-full-access' }, error: new Error('x') })
+  assert.equal(relay.deny, true)
 })

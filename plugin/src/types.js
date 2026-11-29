@@ -107,6 +107,7 @@ export const EVENT_TYPE = Object.freeze({
   SESSION_RELEASED: 'session.released',
   PERMISSION_DOWNGRADED: 'permission.downgraded',
   TOOL_GRANT_REVOKED: 'tool.grant.revoked',
+  GUARD_ERROR: 'guard.error',
   SESSION_ERROR: 'session.error',
   CHANNEL_HEALTH: 'channel.health',
   BUDGET_CONSUMED: 'budget.consumed',
@@ -133,6 +134,7 @@ export const ACTOR = Object.freeze({
   WORKER: 'worker',
   SYSTEM: 'system',
 });
+
 
 
 
