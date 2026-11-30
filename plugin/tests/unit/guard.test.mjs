@@ -8,6 +8,16 @@ test('Relay 白名单：传话类放行', () => {
   }
 })
 
+test('工人白名单：共享黑板是干活必需（post/read 放行），不是越权', () => {
+  assert.equal(workerToolAllowed('secretary_board_post'), true)
+  assert.equal(workerToolAllowed('secretary_board_read'), true)
+  // 但管家类仍然不放行
+  assert.equal(workerToolAllowed('secretary_worker'), false)
+  assert.equal(workerToolAllowed('secretary_revoke_tool'), false)
+  assert.equal(workerToolAllowed('secretary_adopt'), false)
+  assert.equal(workerToolAllowed('secretary_create_task'), false)
+})
+
 test('Relay 白名单：重活类拒绝', () => {
   for (const n of ['edit_image', 'generate_image', 'ego_cli', 'ego_screenshot', 'pwsh', 'write', 'read_image', 'printer_print', 'ksp_control', 'dsh_im_group_history', 'web_fetch']) {
     assert.equal(relayToolAllowed(n), false, n)

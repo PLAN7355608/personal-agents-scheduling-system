@@ -5,7 +5,8 @@ import {
   createToolRequest, decideToolRequest, learnedToolGrant, revokeToolGrant, toolGrant,
 } from '../../src/tool-requests.js'
 
-const T0 = Date.parse('2026-11-29T10:00:00Z')
+// 用「现在」做基准：learnedToolGrant 内部读真实时间，写死日期会随时间推移变成过期
+const T0 = Date.now() - 60_000
 
 function grant(db, { laneId = 'lane_a', workitemId = 'wi_a', scope = 'lane', now = T0 } = {}, tool = 'image_generate') {
   const req = createToolRequest(db, { tool, laneId, workitemId, reason: '要打印', wantScope: scope, now })
@@ -68,5 +69,6 @@ test('收回后工人再申请：回到 pending（不会复用旧的 approved）
   assert.equal(again.status, 'pending')
   db.close()
 })
+
 
 

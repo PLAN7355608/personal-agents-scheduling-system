@@ -89,6 +89,12 @@ export function buildWorkerPrompt(item, cfg, facts = [], memberTexts = [], perso
   if (isWriting) {
     mandatory.push('', '【事实纪律】数字/事实要能追溯来源（本地文件或网页）；无法核实的写「正在/持续」或标「待核」；不得编造，不得把旧报道时点改成新月份。')
   }
+  // 共享黑板：同一条线会反复派活，结论留在板上比留在对话里可靠
+  mandatory.push(
+    '',
+    '【共享黑板】这条线有黑板：开工前可以先 secretary_board_read 看一眼同线已有的结论/待办（避免重复劳动）；',
+    '干完把一句关键结论贴上去：secretary_board_post（kind=note 普通记录 / decision 已定的事 / todo 留给下一单 / blocked 卡点），一句话即可。',
+  )
   const acceptance = Array.isArray(item.acceptance) ? item.acceptance : []
   const reviewMode = String(item.reviewMode || 'self')
   const reviewRules = reviewMode !== 'self'

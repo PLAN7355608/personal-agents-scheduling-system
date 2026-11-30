@@ -1354,6 +1354,20 @@ export function apply(ctx, config) {
   }))
 
   // ---- 工具治理 M1：申请 / 查看 / 决定 ----
+  /** 当前工具调用属于哪个工人任务：先看 exec，再看 agents.currentInitiator（更稳）。 */
+  function currentWorkerScope(exec) {
+    try {
+      const s = workerScopeOf(exec)
+      if (s && (s.workitemId || s.laneId)) return s
+    } catch { /* ignore */ }
+    try {
+      const ag = svc(ctx, 'agents')
+      const cur = ag && typeof ag.currentInitiator === 'function' ? ag.currentInitiator() : null
+      if (cur && cur.id) return workerScopeOf({ agent: { sessionId: cur.id } })
+    } catch { /* ignore */ }
+    return { sessionId: null, workitemId: null, laneId: null }
+  }
+
   function workerScopeOf(exec) {
     return resolveWorkerScope(db, agentSessionId(exec))
   }
@@ -1993,7 +2007,7 @@ export function apply(ctx, config) {
       pinned: { type: 'boolean', description: '可选：钉住，任何线读黑板都能看到（适合全局约定）' },
     },
     output: JSON_OUTPUT,
-    async execute(args) {
+    async execute(args, exec) {
       const text = String(args?.text || '').trim()
       if (!text) return { ok: false, message: 'text 不能为空' }
       let laneId = null
@@ -2003,7 +2017,15 @@ export function apply(ctx, config) {
         if (!found) return { ok: false, message: '找不到这条线：' + laneRef + '（可传 lane_xxx 或上一单的 wi_xxx）' }
         laneId = found.id
       }
-      const wi = String(args?.workitem_id || '').trim() || null
+      let wi = String(args?.workitem_id || '').trim() || null
+      // 工人多半不会传 lane/workitem：默认用「当前会话绑定的任务/线」，避免贴成全局
+      if (!laneRef && !wi) {
+        try {
+          const scope = currentWorkerScope(exec)
+          if (scope.workitemId) wi = scope.workitemId
+          if (scope.laneId) laneId = scope.laneId
+        } catch { /* ignore */ }
+      }
       if (!laneId && wi) {
         const item = getWorkItem(db, wi)
         if (item && item.laneId) laneId = item.laneId
@@ -2025,7 +2047,7 @@ export function apply(ctx, config) {
       all: { type: 'boolean', description: '可选：true = 不看线，读所有最近贴子' },
     },
     output: JSON_OUTPUT,
-    async execute(args) {
+    async execute(args, exec) {
       let laneId = null
       const laneRef = String(args?.lane || '').trim()
       if (laneRef) {
@@ -2033,7 +2055,15 @@ export function apply(ctx, config) {
         if (!found) return { ok: false, message: '找不到这条线：' + laneRef + '（可传 lane_xxx 或上一单的 wi_xxx）' }
         laneId = found.id
       }
-      const wi = String(args?.workitem_id || '').trim()
+      let wi = String(args?.workitem_id || '').trim()
+      // 工人不传参数时默认读「自己这条线」的黑板，而不是全量
+      if (!laneRef && !wi && args?.all !== true) {
+        try {
+          const scope = currentWorkerScope(exec)
+          if (scope.workitemId) wi = scope.workitemId
+          if (scope.laneId) laneId = scope.laneId
+        } catch { /* ignore */ }
+      }
       if (!laneId && wi) {
         const item = getWorkItem(db, wi)
         if (item && item.laneId) laneId = item.laneId
