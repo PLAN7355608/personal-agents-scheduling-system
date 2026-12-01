@@ -7,6 +7,17 @@ import { SCHEMA_VERSION } from './types.js'
 
 const MIGRATIONS = [
   {
+    version: 22,
+    sql: `
+-- 黑板内容治理：状态/保鲜期/同 key 替代；读的时候默认只看生效中的
+ALTER TABLE board_posts ADD COLUMN status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE board_posts ADD COLUMN key TEXT;
+ALTER TABLE board_posts ADD COLUMN supersedes TEXT;
+ALTER TABLE board_posts ADD COLUMN expires_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_board_active ON board_posts(owner_id, lane_id, status);
+`,
+  },
+  {
     version: 21,
     sql: `
 -- 每条线可以固定一个工人模型（前端用 KIMI、后端用 DeepSeek、审计用 GLM、QA 用千问这类分工）
@@ -514,4 +525,5 @@ export function withTransaction(db, fn) {
     throw err
   }
 }
+
 

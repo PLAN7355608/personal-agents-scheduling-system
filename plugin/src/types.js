@@ -1,7 +1,7 @@
 // 常量与契约：状态、事件、交付等级、schema 版本。
 // 所有"魔法字符串"只允许在这里出现，别的模块一律 import。
 
-export const SCHEMA_VERSION = 21;
+export const SCHEMA_VERSION = 22;
 
 /** 多用户缝：v0 恒为 'owner'，但代码里不许出现单用户隐含假设 */
 export const OWNER_DEFAULT = 'owner';
@@ -96,6 +96,7 @@ export const EVENT_TYPE = Object.freeze({
   WORKER_TOOL_START: 'worker.tool.start',
   WORKER_USER_MESSAGE: 'worker.user_message',
   WORKER_CONTINUATION: 'worker.continuation',
+  WORKER_HEARTBEAT: 'worker.heartbeat',
   ITEM_REOPENED: 'item.reopened',
   APPROVAL_REQUESTED: 'approval.requested',
   APPROVAL_ANSWERED: 'approval.answered',
@@ -108,6 +109,11 @@ export const EVENT_TYPE = Object.freeze({
   PERMISSION_DOWNGRADED: 'permission.downgraded',
   TOOL_GRANT_REVOKED: 'tool.grant.revoked',
   GUARD_ERROR: 'guard.error',
+  ITEM_TRACE_ROLLUP: 'item.trace.rollup',
+  LEDGER_COMPACTED: 'ledger.compacted',
+  LEDGER_SCRUBBED: 'ledger.scrubbed',
+  BACKUP_OK: 'backup.ok',
+  BACKUP_FAILED: 'backup.failed',
   SESSION_ERROR: 'session.error',
   CHANNEL_HEALTH: 'channel.health',
   BUDGET_CONSUMED: 'budget.consumed',
@@ -134,6 +140,10 @@ export const ACTOR = Object.freeze({
   WORKER: 'worker',
   SYSTEM: 'system',
 });
+
+
+
+
 
 
 

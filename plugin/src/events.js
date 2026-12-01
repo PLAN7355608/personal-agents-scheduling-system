@@ -1,6 +1,7 @@
 // 事件账本：append-only。写事件是唯一记录真相的方式；状态表只是投影。
 import { randomUUID } from 'node:crypto'
 import { EVENT_TYPES, OWNER_DEFAULT } from './types.js'
+import { scrubValue } from './scrub.js'
 
 let seqFallback = 0
 
@@ -30,11 +31,13 @@ export function appendEvent(db, evt) {
   if (!actor || typeof actor !== 'string') throw new Error('事件必须有 actor')
   if (payload === null || typeof payload !== 'object') throw new Error('payload 必须是对象')
 
+  // 写入即打码：凭据类不落库（保留 sha 前缀，可核对一致性）
+  const safePayload = scrubValue(payload)
   const id = newId('evt')
   db.prepare(
     `INSERT INTO events (id, ts, owner_id, type, schema_version, workitem_id, session_id, channel, peer, actor, payload)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, ts, ownerId, type, schemaVersion, workitemId, sessionId, channel, peer, actor, JSON.stringify(payload))
+  ).run(id, ts, ownerId, type, schemaVersion, workitemId, sessionId, channel, peer, actor, JSON.stringify(safePayload))
 
   const row = db.prepare('SELECT * FROM events WHERE id = ?').get(id)
   return hydrateEvent(row)
@@ -81,3 +84,4 @@ function hydrateEvent(row) {
     payload,
   }
 }
+

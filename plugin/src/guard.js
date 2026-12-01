@@ -65,6 +65,7 @@ const WORKER_ALLOW = [
   /^secretary_status$/,
   // 共享黑板：同线工人之间同步结论/待办/决定，属于「干活必需」不是越权
   /^secretary_board_(post|read)$/,
+  /^secretary_heartbeat$/, // 长命令时主动报活，避免被进度判定误杀
   /^secretary_request_tool$/,
   /^secretary_tool_request_status$/,
   /^read$/, /^write$/, /^edit$/, /^glob$/, /^grep$/,

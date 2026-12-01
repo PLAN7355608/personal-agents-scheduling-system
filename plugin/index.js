@@ -51,6 +51,10 @@ import { decideAdoptMode } from './src/adopt-policy.js'
 import { modelFromEvents, summarizeSeed, trimSeedEvents } from './src/seed.js'
 import { describeSessions } from './src/session-catalog.js'
 import { checkWorkspace, clampPermission } from './src/permission-policy.js'
+import { ledgerStats, runRetention } from './src/retention.js'
+import { laneStepGapMs, probeProgress, progressThresholdMs, sessionLogMtime } from './src/progress.js'
+import { backupNow, backupStatus, newestBackup, rotateBackups } from './src/backup.js'
+import { scanLedger, scrubLedger } from './src/scrub.js'
 import { auditWorkerGuidance, sessionHasManualInput } from './src/session-audit.js'
 import { addRevision, countRevisions, latestRevision, scanRecentFiles } from './src/revisions.js'
 import { costFor, costTotals, estimateCost, extractUsage, recordUsage } from './src/cost.js'
@@ -58,14 +62,14 @@ import { countPendingToolRequests, createToolRequest, decideToolRequest, escalat
 import { pickDuplicate } from './src/dedupe.js'
 import { JUDGE_KIND, judgeToolDecision } from './src/judge.js'
 import { composeReply } from './src/language.js'
-import { listBoard, postBoard, removeBoard } from './src/board.js'
+import { backfillBoardExpiry, expireBoard, listBoard, postBoard, removeBoard } from './src/board.js'
 import { bigFiles, defaultRoots, dirMap, humanBytes, recentFiles } from './src/filemap.js'
 import { buildBrief, buildReview, writeReport } from './src/briefing.js'
 import { applyArchive, proposeBig, scanArchive } from './src/archive.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { httpAuthorized } from './src/http-auth.js'
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { buildWorkitemTrace } from './src/trace.js'
 import { buildPersonaBlock, describePersona, setPersona } from './src/persona.js'
 import { forget, recall, remember, stats as memoryStats } from './src/memory.js'
@@ -81,6 +85,8 @@ const DEFAULTS = {
   workerPreset: 'secretary-worker',
   ownerId: 'owner',
   workerTimeoutSec: 900,
+  // 绝对上限：再慢也在 N 秒后收掉（无进展判定见 src/progress.js）
+  workerAbsoluteCapSec: 7200,
   waitDefaultSec: 45,
   waitMaxSec: 120,
   httpToken: '',
@@ -94,6 +100,10 @@ const DEFAULTS = {
   workerPermissionPreset: 'workspace-write',
   // 内核级权限上限：任何来源（工具/HTTP/定时）请求更高档都会被降级并记事件
   maxWorkerPermission: 'workspace-write',
+  // 账本保留：任务终态 N 天后把高频明细聚合成 rollup，运维噪音按天数清
+  retention: { enabled: true, detailDays: 7, opsDays: 30 },
+  // 每日备份：VACUUM INTO 一致性快照 + 轮转（最近 7 天 + 每周一 + 每月 1 号）
+  backup: { enabled: true, keepDays: 7 },
   // 守卫异常时的兜底：默认放行（保持旧行为）；开启后只对指定权限档 fail-closed
   guardFailClosed: false,
   guardFailClosedTiers: ['danger-full-access'],
@@ -1995,6 +2005,80 @@ export function apply(ctx, config) {
   }))
 
   ctx.tools.register(defineTool({
+    name: 'secretary_ledger_scrub',
+    description:
+      '擦除账本里的凭据形态（API key/token/口令/私钥）。默认只 scan 列清单；apply 才真改。' +
+      '不删行，只把命中片段换成 [已打码:sha=xxxxxxxx]，并写一条 ledger.scrubbed 事件留痕。',
+    parameters: {
+      op: { type: 'string', description: 'scan（默认）| apply' },
+      workitem_id: { type: 'string', description: '可选：只处理这个任务' },
+      since: { type: 'number', description: '可选：起始时间（epoch ms）' },
+      before: { type: 'number', description: '可选：截止时间（epoch ms，用于“90 天前的”这种）' },
+      q: { type: 'string', description: '可选：只处理 payload 里含这个子串的事件' },
+      limit: { type: 'number', description: '最多处理多少条（默认 50 扫描 / 500 擦除）' },
+    },
+    output: JSON_OUTPUT,
+    async execute(args) {
+      const op = String(args?.op || 'scan').toLowerCase()
+      const range = {
+        workitemId: args?.workitem_id ? String(args.workitem_id) : null,
+        since: args?.since != null ? Number(args.since) : null,
+        before: args?.before != null ? Number(args.before) : null,
+        q: args?.q ? String(args.q) : null,
+        limit: args?.limit != null ? Number(args.limit) : undefined,
+      }
+      try {
+        if (op !== 'apply') {
+          const hits = scanLedger(db, range)
+          return { ok: true, op: 'scan', hits: hits.length, items: hits.slice(0, 20), message: hits.length ? '发现 ' + hits.length + ' 处凭据形态（确认后 op=apply 擦除）' : '没有发现凭据形态' }
+        }
+        const r = scrubLedger(db, range)
+        try {
+          appendEvent(db, { type: EVENT_TYPE.LEDGER_SCRUBBED, ownerId: cfg.ownerId, actor: ACTOR.OWNER, payload: { ...r, q: range.q, workitemId: range.workitemId, since: range.since, before: range.before } })
+        } catch { /* 留痕失败不影响结果 */ }
+        return { ok: true, op: 'apply', ...r, message: '已擦除：事件 ' + r.events + ' 条 / 任务 ' + r.workitems + ' 单（原文已不可恢复，只留 sha 前缀）' }
+      } catch (err) {
+        return { ok: false, message: '擦除失败：' + describeError(err) }
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'secretary_heartbeat',
+    description:
+      '【工人专用·可选】报一声「我还活着」：跑长命令/长思考前调一下，写一句正在做什么，' +
+      '内核就不会把它当成没进展而判死。不调用也不影响正常干活（进度会从会话日志自动推断）。',
+    parameters: {
+      workitem_id: { type: 'string', description: '派单里给的任务 ID' },
+      note: { type: 'string', description: '一句在做什么（如「正在跑 npm build，约 8 分钟」）' },
+    },
+    output: JSON_OUTPUT,
+    async execute(args, exec) {
+      let id = String(args?.workitem_id || '').trim()
+      if (!id) {
+        try { id = currentWorkerScope(exec).workitemId || '' } catch { /* ignore */ }
+      }
+      if (!id) return { ok: false, message: '要给 workitem_id（派单里的任务 ID）' }
+      const item = getWorkItem(db, id)
+      if (!item) return { ok: false, message: '找不到任务：' + id }
+      try {
+        appendEvent(db, {
+          type: EVENT_TYPE.WORKER_HEARTBEAT,
+          ownerId: cfg.ownerId,
+          workitemId: id,
+          sessionId: item.sessionId || null,
+          channel: item.sourceChannel,
+          actor: 'worker',
+          payload: { note: String(args?.note || '').slice(0, 300), at: Date.now() },
+        })
+      } catch (err) {
+        return { ok: false, message: '记心跳失败：' + describeError(err) }
+      }
+      return { ok: true, workitem_id: id, message: '收到，内核会把这个任务算作「有进展」' }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
     name: 'secretary_board_post',
     description:
       '【工人/Relay 共用】往共享黑板上贴一条：结论、事实、待办、决定或卡点。同一条线的其他工人和主人都能读到。' +
@@ -2005,6 +2089,9 @@ export function apply(ctx, config) {
       lane: { type: 'string', description: '可选：贴到哪条线（lane_xxx 或 wi_xxx）；不填则用当前任务所在的线' },
       workitem_id: { type: 'string', description: '可选：这条贴子属于哪个任务（工人一般传派单里的任务 ID）' },
       pinned: { type: 'boolean', description: '可选：钉住，任何线读黑板都能看到（适合全局约定）' },
+      key: { type: 'string', description: '可选：主题键（如「命名约定」）。同线同 key 再贴会替代旧条，避免新旧结论打架' },
+      supersedes: { type: 'string', description: '可选：要替代的旧贴 id（bp_xxx），比 key 更精确' },
+      ttl_days: { type: 'number', description: '可选：这条多久后失效（天）。默认 note/todo 7 天、blocked 3 天、fact 30 天、decision 不过期' },
     },
     output: JSON_OUTPUT,
     async execute(args, exec) {
@@ -2030,9 +2117,16 @@ export function apply(ctx, config) {
         const item = getWorkItem(db, wi)
         if (item && item.laneId) laneId = item.laneId
       }
-      const r = postBoard(db, { ownerId: cfg.ownerId, laneId, workitemId: wi, kind: args?.kind, text, pinned: !!args?.pinned })
+      const r = postBoard(db, {
+        ownerId: cfg.ownerId, laneId, workitemId: wi, kind: args?.kind, text,
+        pinned: !!args?.pinned, key: args?.key ? String(args.key) : null,
+        supersedes: args?.supersedes ? String(args.supersedes) : null,
+        ttlDays: args?.ttl_days != null ? Number(args.ttl_days) : null,
+      })
       if (!r.ok) return { ok: false, message: r.reason }
-      return { ok: true, post: r.post, message: '已贴到黑板' + (laneId ? '（这条线）' : '（全局）') }
+      const extra = (r.superseded && r.superseded.length ? '；替代了 ' + r.superseded.length + ' 条旧贴' : '') +
+        (r.trimmed && r.trimmed.length ? '；归档了 ' + r.trimmed.length + ' 条最老的' : '')
+      return { ok: true, post: r.post, superseded: r.superseded || [], trimmed: r.trimmed || [], message: '已贴到黑板' + (laneId ? '（这条线）' : '（全局）') + extra }
     },
   }))
 
@@ -2045,6 +2139,9 @@ export function apply(ctx, config) {
       kind: { type: 'string', description: '可选：只看某类，如 decision / todo（多个用逗号）' },
       limit: { type: 'number', description: '最多几条，默认 30' },
       all: { type: 'boolean', description: '可选：true = 不看线，读所有最近贴子' },
+      query: { type: 'string', description: '可选：关键词过滤（正文/类型/key），按需精准取，不要全量拉' },
+      active_only: { type: 'boolean', description: '可选：默认 true 只看生效中的（未过期、未被替代）；false = 连已归档的一起看' },
+      include_archived: { type: 'boolean', description: '可选：true = 包含已过期/已被替代/已归档的贴子（默认不含）' },
     },
     output: JSON_OUTPUT,
     async execute(args, exec) {
@@ -2069,11 +2166,14 @@ export function apply(ctx, config) {
         if (item && item.laneId) laneId = item.laneId
       }
       const kinds = String(args?.kind || '').split(',').map((s) => s.trim()).filter(Boolean)
+      const includeArchived = args?.include_archived === true
       const posts = listBoard(db, {
         ownerId: cfg.ownerId,
         laneId: args?.all ? null : laneId,
         kinds: kinds.length ? kinds : null,
         limit: args?.limit,
+        query: args?.query ? String(args.query) : null,
+        activeOnly: includeArchived ? false : args?.active_only !== false,
       })
       return { ok: true, laneId: args?.all ? null : laneId, count: posts.length, posts }
     },
@@ -3017,7 +3117,7 @@ export function apply(ctx, config) {
 
             let body
             if (path === '/status' || path === '/') {
-              body = { ok: true, dbPath: cfg.dbPath, schemaVersion: getSchemaVersion(db), events: countEvents(db), counts: summaryCounts(db), lastError: state.lastError, guardErrors: Number(state.guardErrors || 0), startedAt: state.startedAt, clientHalf: clientHalfInfo(), reporter: deliveryBudget(db, { ownerId: cfg.ownerId, budget: cfg.reporter.dailyL3Budget }), outbox: outboxSummary(), hardware: state.hardware, resources: { sample: state.sample, plan: state.plan, concurrency: state.concurrency.current, overloaded: state.overloaded }, schedules: listSchedules(db, { limit: 10 }).length }
+              body = { ok: true, dbPath: cfg.dbPath, schemaVersion: getSchemaVersion(db), events: countEvents(db), counts: summaryCounts(db), lastError: state.lastError, guardErrors: Number(state.guardErrors || 0), ledger: ledgerStats(db), backup: backupStatus(cfg.backup?.dir || join(dirname(cfg.dbPath), 'backups', 'daily')), startedAt: state.startedAt, clientHalf: clientHalfInfo(), reporter: deliveryBudget(db, { ownerId: cfg.ownerId, budget: cfg.reporter.dailyL3Budget }), outbox: outboxSummary(), hardware: state.hardware, resources: { sample: state.sample, plan: state.plan, concurrency: state.concurrency.current, overloaded: state.overloaded }, schedules: listSchedules(db, { limit: 10 }).length }
             } else if (path === '/tree') {
               // 任务树 + 线时间条：给面板/看板画泳道与 outline，纯数据
               const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit')) || 200))
@@ -3202,6 +3302,11 @@ export function apply(ctx, config) {
                     const pend = Number(db.prepare("SELECT COUNT(*) AS n FROM tool_requests WHERE owner_id = ? AND status IN ('pending','escalated')").get(cfg.ownerId).n || 0)
                     if (pend) out.push({ level: 'info', kind: 'tool', text: pend + ' 个工具申请待批' })
                   } catch { /* ignore */ }
+                  try {
+                    const bs = backupStatus(cfg.backup?.dir || join(dirname(cfg.dbPath), 'backups', 'daily'))
+                    if (!bs.has) out.push({ level: 'warn', kind: 'backup', text: '还没有任何备份（每日备份没跑起来？）' })
+                    else if (bs.ageHours > 36) out.push({ level: 'warn', kind: 'backup', text: '最新备份已 ' + bs.ageHours + ' 小时前（超过 36h）' })
+                  } catch { /* ignore */ }
                   if (state.overloaded) out.push({ level: 'warn', kind: 'resource', text: '资源过载，已收紧派单' })
                   return out
                 })(),
@@ -3353,42 +3458,34 @@ export function apply(ctx, config) {
   ctx.effect(() => {
     const timer = setInterval(async () => {
       try {
-        const cutoff = Date.now() - timeoutMs
-        // 活跃度按「任务最近事件」算，不只看 updated_at：工人一直在调工具/跑命令就不该被判超时。
-        // 查询抽到 src/recovery.js 的 findTimedOutRunning（SQL 原样，可单测）。
-        const rows = findTimedOutRunning(db, cutoff)
-        for (const row of rows) {
-          transition(db, row.id, ITEM_STATUS.BLOCKED, {
-            reason: 'worker 超时（超过 ' + Math.round(timeoutMs / 60000) + ' 分钟无进展）',
-            payload: { needsHuman: true },
+        // 进度驱动：进度 = 账本里有新事件 / 工人会话日志在增长；阈值按这条线最近步间隔自适应。
+        // 取代了原来「15 分钟超时」+「派单 8 分钟无回音」两条魔数规则。
+        const absoluteCapMs = Math.max(600, Number(cfg.workerAbsoluteCapSec) || 7200) * 1000
+        const running = db.prepare(
+          `SELECT w.*,
+                  COALESCE((SELECT MAX(e.ts) FROM events e WHERE e.workitem_id = w.id), w.updated_at) AS last_event,
+                  COALESCE((SELECT MAX(e2.ts) FROM events e2 WHERE e2.workitem_id = w.id AND e2.type = 'item.state'), w.updated_at) AS dispatched_at
+             FROM workitems w WHERE w.status = 'running'`,
+        ).all()
+        for (const row of running) {
+          const logMtime = sessionLogMtime(row.session_id)
+          const lastProgress = Math.max(Number(row.last_event || 0), Number(logMtime || 0))
+          const threshold = progressThresholdMs({ p50StepGapMs: laneStepGapMs(db, row.lane_id) })
+          const probe = probeProgress({
+            lastProgressAt: lastProgress,
+            dispatchedAt: Number(row.dispatched_at || row.updated_at),
+            now: Date.now(),
+            thresholdMs: threshold,
+            absoluteCapMs,
           })
+          if (!probe.stale) continue
+          transition(db, row.id, ITEM_STATUS.BLOCKED, { reason: 'worker ' + probe.reason, payload: { needsHuman: true } })
           closeWorkerSessions(row.id)
           const timedOut = getWorkItem(db, row.id)
           await notifyDelivery(timedOut, 'blocked')
           if (timedOut.laneId) laneReleaseAndPump(timedOut.laneId)
-          log('任务超时标 blocked：' + row.id)
+          log('任务按进度判死：' + row.id + '（' + probe.reason + '）')
         }
-        // 派单后毫无回音（resume 到死会话的典型症状）：不必等满 15 分钟，按更短的静默窗口判死
-        try {
-          const silentMs = Math.max(120, Number(cfg.dispatchSilentSec) || 8 * 60) * 1000
-          for (const row of findSilentDispatches(db, { silentMs })) {
-            const cur = getWorkItem(db, row.id)
-            if (!cur || cur.status !== ITEM_STATUS.RUNNING) continue
-            transition(db, cur.id, ITEM_STATUS.BLOCKED, {
-              reason: '派单后 ' + Math.round(silentMs / 60000) + ' 分钟工人没有任何回音（会话可能已失效）',
-              payload: { needsHuman: true },
-            })
-            closeWorkerSessions(cur.id)
-            // 这条线绑定的会话已经不可信：清掉，下次派单直接建新工人
-            if (cur.laneId) {
-              try { releaseLane(db, cur.laneId, { keepSession: false }) } catch { /* ignore */ }
-            }
-            const dead = getWorkItem(db, cur.id)
-            await notifyDelivery(dead, 'blocked')
-            if (dead.laneId) laneReleaseAndPump(dead.laneId)
-            log('派单后无回音标 blocked：' + dead.id)
-          }
-        } catch (err) { log('无回音检测失败：' + describeError(err)) }
         // 任务已结束但工具申请还挂着：自动拒绝，避免永久 pending 无人处理
         try {
           const stale = db.prepare(
@@ -3401,6 +3498,39 @@ export function apply(ctx, config) {
         auditWorkerGuidanceLite()
         scanUsageLite()
         scanContinuationArtifacts()
+        // 账本保留：每天一次即可（明细聚合 + 运维噪音清理），失败不影响主循环
+        try {
+          const rcfg = cfg.retention || {}
+          const everyMs = 24 * 3600 * 1000
+          if (rcfg.enabled !== false && Date.now() - (state.lastRetentionAt || 0) > everyMs) {
+            state.lastRetentionAt = Date.now()
+            const r = runRetention(db, { ownerId: cfg.ownerId, detailDays: Number(rcfg.detailDays) || 7, opsDays: Number(rcfg.opsDays) || 30 })
+            try {
+              const bf = backfillBoardExpiry(db, { ownerId: cfg.ownerId })
+              if (bf) log('黑板补保鲜期：' + bf + ' 条')
+              const ex = expireBoard(db, { ownerId: cfg.ownerId })
+              if (ex) log('黑板过期归档：' + ex + ' 条')
+            } catch { /* ignore */ }
+            if (r.rolledTasks || r.deletedOpsNoise) log('账本保留：聚合 ' + r.rolledTasks + ' 单 / 删明细 ' + r.deletedDetailEvents + ' 条 / 清噪音 ' + r.deletedOpsNoise + ' 条')
+          }
+        } catch (err) { log('账本保留失败：' + describeError(err)) }
+        // 每日备份：VACUUM INTO 出快照，校验条数后轮转；失败写事件等面板告警
+        try {
+          const bcfg = cfg.backup || {}
+          if (bcfg.enabled !== false && Date.now() - (state.lastBackupAt || 0) > 24 * 3600 * 1000) {
+            state.lastBackupAt = Date.now()
+            const dir = bcfg.dir || join(dirname(cfg.dbPath), 'backups', 'daily')
+            const b = backupNow(db, { dir })
+            if (b.ok) {
+              rotateBackups(dir, { keepDays: Number(bcfg.keepDays) || 7 })
+              log('备份完成：' + Math.round(b.bytes / 1024 / 1024) + 'MB · ' + b.counts.events + ' 事件')
+              try { appendEvent(db, { type: EVENT_TYPE.BACKUP_OK, ownerId: cfg.ownerId, actor: ACTOR.KERNEL, payload: { file: b.file, bytes: b.bytes, counts: b.counts } }) } catch { /* ignore */ }
+            } else {
+              log('备份失败：' + (b.error || b.integrity))
+              try { appendEvent(db, { type: EVENT_TYPE.BACKUP_FAILED, ownerId: cfg.ownerId, actor: ACTOR.KERNEL, payload: { error: b.error || b.integrity } }) } catch { /* ignore */ }
+            }
+          }
+        } catch (err) { log('备份作业异常：' + describeError(err)) }
         refreshResources()
         fireDueSchedules()
         // 租约维护：过期清掉；任务终态后释放（1 小时窗口内的终态任务）
@@ -3475,6 +3605,10 @@ export function apply(ctx, config) {
 }
 
 export { DELIVERY_LEVEL }
+
+
+
+
 
 
 
