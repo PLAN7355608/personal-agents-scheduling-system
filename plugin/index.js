@@ -67,6 +67,8 @@ import { bigFiles, defaultRoots, dirMap, humanBytes, recentFiles } from './src/f
 import { buildBrief, buildReview, writeReport } from './src/briefing.js'
 import { applyArchive, proposeBig, scanArchive } from './src/archive.js'
 import { createHash, randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { httpAuthorized } from './src/http-auth.js'
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -103,10 +105,11 @@ const DEFAULTS = {
   // 账本保留：任务终态 N 天后把高频明细聚合成 rollup，运维噪音按天数清
   retention: { enabled: true, detailDays: 7, opsDays: 30 },
   // 每日备份：VACUUM INTO 一致性快照 + 轮转（最近 7 天 + 每周一 + 每月 1 号）
-  backup: { enabled: true, keepDays: 7 },
-  // 守卫异常时的兜底：默认放行（保持旧行为）；开启后只对指定权限档 fail-closed
-  guardFailClosed: false,
-  guardFailClosedTiers: ['danger-full-access'],
+  backup: { enabled: true, keepDays: 7, offsite: true, offsiteDays: 7 },
+  // 守卫异常时的兜底：默认 fail-closed（工人/Relay 会话在灰度权限档内出错时拒绝）；
+  // 主人自己的会话永远放行，不受影响。
+  guardFailClosed: true,
+  guardFailClosedTiers: ['danger-full-access', 'workspace-write'],
   // 工作区白名单：空 = 只允许 workspaceRoot 及其子目录
   allowedWorkspaces: [],
   workerApprovalPolicy: 'ask',
@@ -246,8 +249,7 @@ export function apply(ctx, config) {
               actor: ACTOR.SYSTEM,
               payload: { scheduleId: s.id, reason: '今日已达上限 ' + s.maxPerDay, firedToday: n },
             })
-            // 推到下一次，避免每 30 秒重复判断
-            try { claimOccurrence(db, s, { now }) } catch { /* ignore */ }
+            // 达上限：不要 claim——claim 会把 occurrence 记成 fired，等于把「跳过」记成「触发」
             continue
           }
         } catch { /* ignore */ }
@@ -297,6 +299,17 @@ export function apply(ctx, config) {
           },
         })
         scheduleDispatch(getWorkItem(db, item.id))
+        // 触发成功后落 cooldown（cooldown_s 存在 template.__cooldown_s，避免动表结构）
+        const cooldownS = s.template && typeof s.template === 'object' ? Number(s.template.__cooldown_s || 0) : 0
+        if (cooldownS > 0) {
+          try {
+            db.prepare('UPDATE schedules SET cooldown_until = ?, updated_at = ? WHERE id = ?').run(now + cooldownS * 1000, now, s.id)
+          } catch (err) { log('写 cooldown 失败：' + describeError(err)) }
+        }
+        // at / after_task 都是一次性：触发完置 expired，不再 active
+        if (s.kind === 'at' || s.kind === 'after_task') {
+          try { setScheduleStatus(db, s.id, 'expired', now) } catch { /* ignore */ }
+        }
       } catch (err) {
         log('定时触发建任务失败：' + describeError(err))
       }
@@ -624,6 +637,44 @@ export function apply(ctx, config) {
   }
 
   // 续作：任务 done 后主人继续让同一工人改，记一条 continuation + 观察到的产物变更
+  /**
+   * 续作扫哪些目录：优先「这一单的工人自己动过的文件所在目录」。
+   * 早先直接扫 item.workspace，工作区=d盘根时会把隔壁项目的文件也登记成产物（2026-12-05 ksp-ai-pilot 那次）。
+   */
+  function continuationScanDirs(workitemId, workspace, scope) {
+    const dirs = new Set()
+    const root = workspace ? String(workspace).replace(/[\\/]+$/, '').toLowerCase() : ''
+    try {
+      const rows = db.prepare(
+        "SELECT payload FROM events WHERE workitem_id = ? AND type = 'worker.tool' AND payload LIKE '%file_path%' ORDER BY seq DESC LIMIT 40",
+      ).all(workitemId)
+      for (const r of rows) {
+        let p = null
+        try { p = JSON.parse(r.payload) } catch { continue }
+        let s = p && p.summary
+        if (typeof s === 'string') { try { s = JSON.parse(s) } catch { s = null } }
+        const fp = s && (s.file_path || s.path)
+        if (!fp) continue
+        const file = String(fp)
+        if (root && !file.toLowerCase().startsWith(root)) continue
+        dirs.add(dirname(file))
+      }
+    } catch { /* ignore */ }
+    if (!dirs.size && workspace && scope) dirs.add(join(workspace, String(scope)))
+    return [...dirs].slice(0, 4)
+  }
+
+  /** 续作产物：只在工人动过的目录里找新版本；一个都找不到就不扫（宁缺勿滥）。 */
+  function scanContinuationFiles({ id, workspace, scope }, since) {
+    const out = []
+    for (const dir of continuationScanDirs(id, workspace, scope)) {
+      try {
+        for (const f of scanRecentFiles(dir, since, { limit: 10 })) out.push(f)
+      } catch { /* ignore */ }
+    }
+    return out.slice(0, 10)
+  }
+
   function recordContinuation(item, newGuidance) {
     if (!item || !newGuidance) return
     try {
@@ -653,7 +704,7 @@ export function apply(ctx, config) {
     } catch { /* ignore */ }
     try {
       const since = Number(item.updatedAt || item.createdAt || 0)
-      for (const f of scanRecentFiles(item.workspace, since, { limit: 10 })) {
+      for (const f of scanContinuationFiles(item, since)) {
         addRevision(db, {
           workitemId: item.id,
           path: f.path,
@@ -753,7 +804,7 @@ export function apply(ctx, config) {
     lastUsageScanAt = now
     try {
       const rows = db.prepare(
-        "SELECT id, model, session_id FROM workitems WHERE session_id IS NOT NULL AND (status IN ('running','blocked') OR updated_at > ?) ORDER BY updated_at DESC LIMIT 5",
+        "SELECT id, model, lane_id, session_id FROM workitems WHERE session_id IS NOT NULL AND (status IN ('running','blocked') OR updated_at > ?) ORDER BY updated_at DESC LIMIT 5",
       ).all(now - 3600 * 1000)
       for (const row of rows) {
         let events = []
@@ -762,9 +813,33 @@ export function apply(ctx, config) {
         } catch { continue }
         const usage = extractUsage(events)
         if (!usage.total) continue
+        // 会话日志里的 usage 是「整条会话累计」，不是这一单的。
+        // 直接记会让同一会话的后续每一单都把前面所有 token 再算一遍（实测同一会话三单金额一模一样）。
+        // 所以按会话记一个水位线，只记增量。
+        const watermarkKey = 'usage.watermark.' + row.session_id
+        let prevTotal = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        try {
+          const raw = appStateGet(watermarkKey)
+          if (raw) prevTotal = JSON.parse(raw)
+        } catch { /* 脏水位线就当 0 处理 */ }
+        const delta = {
+          input: Math.max(0, usage.input - Number(prevTotal.input || 0)),
+          output: Math.max(0, usage.output - Number(prevTotal.output || 0)),
+          cacheRead: Math.max(0, usage.cacheRead - Number(prevTotal.cacheRead || 0)),
+          cacheWrite: Math.max(0, usage.cacheWrite - Number(prevTotal.cacheWrite || 0)),
+        }
+        delta.total = delta.input + delta.output
+        if (!delta.total) continue
+        try { appStateSet(watermarkKey, JSON.stringify({ input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite })) } catch { /* ignore */ }
         const rates = (cfg.cost && cfg.cost.rates) || {}
-        const rate = rates[row.model] || rates['default'] || null
-        recordUsage(db, { workitemId: row.id, sessionId: row.session_id, usage, costCny: estimateCost(usage, rate), now })
+        // 派单多半没写 workitems.model（模型钉在线/主题上），所以要用线的模型兜底，
+        // 否则一律落回 default 单价，不同模型的花费就分不出来了。
+        let rateKey = row.model || null
+        if (!rateKey && row.lane_id) {
+          try { rateKey = (db.prepare('SELECT model FROM lanes WHERE id = ?').get(row.lane_id) || {}).model || null } catch { /* ignore */ }
+        }
+        const rate = (rateKey && rates[rateKey]) || rates['default'] || null
+        recordUsage(db, { workitemId: row.id, sessionId: row.session_id, usage: delta, costCny: estimateCost(delta, rate), now })
       }
     } catch (err) {
       log('花费扫描失败：' + describeError(err))
@@ -781,7 +856,7 @@ export function apply(ctx, config) {
     lastArtifactScanAt = now
     try {
       const rows = db.prepare(
-        `SELECT w.id, w.workspace, w.updated_at FROM workitems w
+        `SELECT w.id, w.workspace, w.scope, w.updated_at FROM workitems w
          WHERE w.workspace IS NOT NULL AND w.updated_at > ?
            AND EXISTS (SELECT 1 FROM events e WHERE e.workitem_id = w.id AND e.type = ?)
          ORDER BY w.updated_at DESC LIMIT 5`,
@@ -789,7 +864,7 @@ export function apply(ctx, config) {
       for (const row of rows) {
         const lastRev = db.prepare('SELECT MAX(created_at) AS t FROM revisions WHERE workitem_id = ?').get(row.id)
         const since = Math.max(Number(lastRev && lastRev.t ? lastRev.t : 0), Number(row.updated_at || 0))
-        for (const f of scanRecentFiles(row.workspace, since, { limit: 10 })) {
+        for (const f of scanContinuationFiles({ id: row.id, workspace: row.workspace, scope: row.scope }, since)) {
           addRevision(db, {
             workitemId: row.id,
             path: f.path,
@@ -862,6 +937,16 @@ export function apply(ctx, config) {
   })
 
   // ---------------- 工具 ----------------
+  // 派单去重（create_task 工具与 HTTP POST /tasks 共用）：同一工作区已有「在办」同类任务就复用。
+  // blocked 只在 24h 内算「在办」，7 天前卡死的 blocked 单不再挡新单。
+  function findDuplicateWorkitem(cwd, text) {
+    const cutoff = Date.now() - 24 * 3600 * 1000
+    const rows = db.prepare(
+      "SELECT id, status, intent FROM workitems WHERE workspace = ? AND (status IN ('intake','triaged','queued','running','waiting_human') OR (status = 'blocked' AND updated_at > ?)) ORDER BY created_at DESC LIMIT 50",
+    ).all(cwd, cutoff)
+    return pickDuplicate(rows, text)
+  }
+
   ctx.tools.register(defineTool({
     name: 'secretary_create_task',
     description:
@@ -933,11 +1018,18 @@ export function apply(ctx, config) {
       // 派单去重：同一工作区已有同类在办任务时复用，避免「一活两单、两个工人并发改同一台机器」
       if (args?.force !== true) {
         try {
-          const activeRows = db.prepare(
-            "SELECT id, status, intent FROM workitems WHERE workspace = ? AND status IN ('intake','triaged','queued','running','waiting_human','blocked') ORDER BY created_at DESC LIMIT 50",
-          ).all(cwd)
-          const dup = pickDuplicate(activeRows, text)
+          const dup = findDuplicateWorkitem(cwd, text)
           if (dup) {
+            try {
+              appendEvent(db, {
+                type: EVENT_TYPE.LANE_ROUTED,
+                ownerId: cfg.ownerId,
+                workitemId: dup.id,
+                channel: 'gui',
+                actor: ACTOR.RELAY,
+                payload: { reusedFrom: dup.id, reason: '去重：已有同类任务在办', intent: text.slice(0, 200) },
+              })
+            } catch (err) { log('写去重复用事件失败：' + describeError(err)) }
             return {
               ok: true,
               reused: true,
@@ -1757,9 +1849,18 @@ export function apply(ctx, config) {
       limit: { type: 'number', description: 'list 条数，默认 10，最大 50' },
     },
     output: JSON_OUTPUT,
-    async execute(args) {
+    async execute(args, exec) {
       const action = String(args?.action || 'list').toLowerCase()
       const id = String(args?.workitem_id || '').trim()
+      // 验收只能主人侧发起：工人会话调 accept/reject 一律拒（审计指出过：任何非工人会话都能把任务置 done）
+      if (action === 'accept' || action === 'reject') {
+        try {
+          const sid = agentSessionId(exec)
+          if (sid && db.prepare("SELECT 1 AS x FROM sessions WHERE id = ? AND role = 'worker' LIMIT 1").get(sid)) {
+            return { ok: false, message: '工人会话无权验收（只能提交，不能自己判自己过）' }
+          }
+        } catch { /* 查不到就按主人侧处理 */ }
+      }
       try {
         if (action === 'accept') {
           if (!id) return { ok: false, message: 'workitem_id 不能为空' }
@@ -1850,6 +1951,7 @@ export function apply(ctx, config) {
               topic: args?.topic || null,
               model: args?.model || null,
               lane: args?.lane || null,
+              __cooldown_s: args?.cooldown_s ? Number(args.cooldown_s) : null,
             },
           })
           return { ok: true, schedule: s, message: '已建计划 ' + s.id + '（下次 ' + (s.nextRunAt ? new Date(s.nextRunAt).toISOString() : '等锚点任务') + '）' }
@@ -2717,6 +2819,9 @@ export function apply(ctx, config) {
       try {
         const sid0 = agentSessionId(exec)
         if (sid0) {
+          const ap0 = svc(ctx, 'agentPresets')
+          const sess0 = exec && exec.agent && exec.agent.session
+          const preset0 = ap0 && sess0 && typeof ap0.presetForSession === 'function' ? ap0.presetForSession(sess0) : null
           const r0 = db.prepare("SELECT workitem_id FROM sessions WHERE id = ? AND role = 'worker' ORDER BY rowid DESC LIMIT 1").get(sid0)
           if (r0) {
             fallbackCtx.isWorker = true
@@ -2724,10 +2829,11 @@ export function apply(ctx, config) {
               const w0 = getWorkItem(db, r0.workitem_id)
               fallbackCtx.permission = (w0 && w0.permission) || null
             }
+          } else if (preset0 === cfg.workerPreset) {
+            // 查不到 sessions 行但会话是工人预设：仍按工人处理，权限用默认档（fail-closed 灰度可命中 workspace-write）
+            fallbackCtx.isWorker = true
+            fallbackCtx.permission = cfg.workerPermissionPreset || null
           }
-          const ap0 = svc(ctx, 'agentPresets')
-          const sess0 = exec && exec.agent && exec.agent.session
-          const preset0 = ap0 && sess0 && typeof ap0.presetForSession === 'function' ? ap0.presetForSession(sess0) : null
           fallbackCtx.isRelay = preset0 === cfg.relayPreset
         }
       } catch { /* 兜底上下文算不出来就按非工人处理 */ }
@@ -2735,14 +2841,19 @@ export function apply(ctx, config) {
         const name = toolNameOf(exec)
         const sid = agentSessionId(exec)
         const rawArgs = exec?.arguments ?? exec?.args ?? exec?.input
+        const ap = svc(ctx, 'agentPresets')
+        const sess = exec && exec.agent && exec.agent.session
+        const preset = ap && sess && typeof ap.presetForSession === 'function' ? ap.presetForSession(sess) : null
         let worker = null
         let row = null
         let w = null
         let delCommand = ''
         if (sid) {
           row = db.prepare("SELECT workitem_id FROM sessions WHERE id = ? AND role = 'worker' ORDER BY rowid DESC LIMIT 1").get(sid)
-          if (row) {
-            w = row.workitem_id ? getWorkItem(db, row.workitem_id) : null
+          // 查不到 sessions 行但会话是工人预设：仍按工人处理（绑定为空 → 无 stop/租约/授权，但白名单与系统边界照拦）
+          const isWorkerSession = !!row || preset === cfg.workerPreset
+          if (isWorkerSession) {
+            w = (row && row.workitem_id) ? getWorkItem(db, row.workitem_id) : null
             const laneId = w ? w.laneId : null
             const status = w ? w.status : null
             // 任务已取消/结束：工人默认必须停手；但主人在会话里手动接管（批注、改稿）时放行
@@ -2750,7 +2861,7 @@ export function apply(ctx, config) {
             // 文件写租约：同路径同时只允许一个任务写（读不限）
             let leaseConflict = null
             try {
-              if ((name === 'write' || name === 'edit') && row.workitem_id) {
+              if ((name === 'write' || name === 'edit') && row && row.workitem_id) {
                 const target = rawArgs && typeof rawArgs === 'object' ? (rawArgs.file_path || rawArgs.path) : null
                 if (target) {
                   const lease = acquireLease(db, { path: target, workitemId: row.workitem_id })
@@ -2774,14 +2885,11 @@ export function apply(ctx, config) {
               status,
               takeover: ended ? manualTakeover(sid, w) : false,
               leaseConflict,
-              hasGrant: hasToolGrant(db, { tool: name, workitemId: row.workitem_id, laneId }),
+              hasGrant: hasToolGrant(db, { tool: name, workitemId: row ? row.workitem_id : null, laneId }),
               deletion,
             }
           }
         }
-        const ap = svc(ctx, 'agentPresets')
-        const sess = exec && exec.agent && exec.agent.session
-        const preset = ap && sess && typeof ap.presetForSession === 'function' ? ap.presetForSession(sess) : null
         const decision = evaluateGuard({ toolName: name, args: rawArgs, worker, isRelay: preset === cfg.relayPreset })
 
         if (decision.verdict === 'block') {
@@ -2801,7 +2909,7 @@ export function apply(ctx, config) {
             const req = createToolRequest(db, {
               ownerId: cfg.ownerId,
               laneId: w ? w.laneId : null,
-              workitemId: row.workitem_id,
+              workitemId: row ? row.workitem_id : null,
               sessionId: sid,
               tool: 'file.delete',
               reason: decision.reason + (decision.targets && decision.targets.length ? '：' + decision.targets.slice(0, 5).join('、') : ''),
@@ -2817,7 +2925,7 @@ export function apply(ctx, config) {
           appendEvent(db, {
             type: EVENT_TYPE.FILE_DELETED,
             ownerId: cfg.ownerId,
-            workitemId: row.workitem_id,
+            workitemId: row ? row.workitem_id : null,
             sessionId: sid,
             channel: w ? w.sourceChannel : null,
             actor: 'worker',
@@ -2935,6 +3043,25 @@ export function apply(ctx, config) {
               const wsCheck = checkWorkspace(ws.cwd, { allowedWorkspaces: cfg.allowedWorkspaces || [], workspaceRoot: cfg.workspaceRoot })
               if (!wsCheck.ok) return send(res, 400, { ok: false, error: wsCheck.reason })
               let cwd = ws.cwd
+              // 派单去重（与 create_task 工具同一套）：force 绕过
+              if (body.force !== true) {
+                try {
+                  const dup = findDuplicateWorkitem(cwd, text)
+                  if (dup) {
+                    try {
+                      appendEvent(db, {
+                        type: EVENT_TYPE.LANE_ROUTED,
+                        ownerId: cfg.ownerId,
+                        workitemId: dup.id,
+                        channel: 'gui',
+                        actor: ACTOR.RELAY,
+                        payload: { reusedFrom: dup.id, reason: '去重：已有同类任务在办（http）', intent: text.slice(0, 200) },
+                      })
+                    } catch { /* ignore */ }
+                    return send(res, 200, { ok: true, reused: true, workitem_id: dup.id, status: dup.status, message: '已有同类任务在办，未重复建单；force=true 可绕过' })
+                  }
+                } catch (err) { log('HTTP 去重检查失败（继续建单）：' + describeError(err)) }
+              }
               const perm = clampPermission(normalizeWorkerPermission(body.permission, cfg.workerPermissionPreset), { max: cfg.maxWorkerPermission })
               // 显式接续某条线：lane_xxx 或上一单 wi_xxx
               let lane = null
@@ -3113,6 +3240,32 @@ export function apply(ctx, config) {
               return send(res, r.ok ? 200 : 404, { ok: r.ok, ...r })
             }
 
+            // 面板发帖（POST /board）：必须放在 GET 闸门之前，否则会被 405 拦掉
+            if (method === 'POST' && path === '/board') {
+              const body = await readJsonBody(req)
+              const text = String(body.text || '').trim()
+              if (!text) return send(res, 400, { ok: false, error: 'text 不能为空' })
+              let laneId = null
+              if (body.lane) {
+                const lane = findLaneRef(db, String(body.lane))
+                if (!lane) return send(res, 400, { ok: false, error: '找不到这条线：' + body.lane })
+                laneId = lane.id
+              }
+              const r = postBoard(db, {
+                ownerId: cfg.ownerId,
+                laneId,
+                workitemId: body.workitem_id ? String(body.workitem_id) : null,
+                kind: body.kind ? String(body.kind) : 'note',
+                text,
+                pinned: body.pinned === true,
+                key: body.key ? String(body.key) : null,
+                supersedes: body.supersedes ? String(body.supersedes) : null,
+                ttlDays: Number.isFinite(Number(body.ttl_days)) ? Number(body.ttl_days) : undefined,
+              })
+              if (!r.ok) return send(res, 400, r)
+              return send(res, 200, { ok: true, post: r.post })
+            }
+
             if (method !== 'GET') return send(res, 405, { ok: false, error: 'method not allowed' })
 
             let body
@@ -3269,7 +3422,7 @@ export function apply(ctx, config) {
                 ok: true,
                 counts: summaryCounts(db),
                 active: active.map((w) => ({ id: w.id, status: w.status, intent: w.intent, needsHuman: w.needsHuman, createdAt: w.createdAt, updatedAt: w.updatedAt, sessionId: w.sessionId, laneId: w.laneId, workspace: w.workspace, projectRoot: w.projectRoot, scope: w.scope, scopeSource: w.scopeSource, lastStep: lastWorkerTool(w.id), guidance: guidanceCounts[w.id] || 0, revisions: revisionCounts[w.id] || 0, latestRevision: latestRevision(db, w.id), cost: costFor(db, w.id) })),
-                lanes: listLanes(db, { ownerId: cfg.ownerId, limit: 20 }).map((l) => ({ id: l.id, key: l.key, status: l.status, projectRoot: l.projectRoot, scope: l.scope, scopeMode: l.scopeMode, sessionId: l.sessionId, current: l.currentWorkitemId, lastUsedAt: l.lastUsedAt })),
+                lanes: listLanes(db, { ownerId: cfg.ownerId, limit: 20 }).map((l) => ({ id: l.id, key: l.key, label: l.label || null, model: l.model || null, status: l.status, projectRoot: l.projectRoot, scope: l.scope, scopeMode: l.scopeMode, sessionId: l.sessionId, current: l.currentWorkitemId, lastUsedAt: l.lastUsedAt })),
                 needsHuman: active.filter((w) => w.needsHuman).length,
                 recent: db.prepare("SELECT * FROM workitems WHERE status IN ('done','failed','cancelled') ORDER BY updated_at DESC LIMIT 5").all().map((r) => ({ id: r.id, status: r.status, intent: String(r.intent || '').slice(0, 60), updatedAt: Number(r.updated_at), sessionId: r.session_id || null, laneId: r.lane_id || null, projectRoot: r.project_root || null, scope: r.scope || null, scopeSource: r.scope_source || null, scopeConfidence: r.scope_confidence ?? null, workspace: r.workspace || null, guidance: guidanceCounts[r.id] || 0, revisions: revisionCounts[r.id] || 0, latestRevision: latestRevision(db, r.id) })),
                 workers: Number(runningCount.n || 0),
@@ -3389,7 +3542,9 @@ export function apply(ctx, config) {
             } else if (path === '/outbox') {
               const channel = url.searchParams.get('channel') || undefined
               const after = Number(url.searchParams.get('after')) || 0
-              body = { ok: true, items: outboxList(db, { channel, afterSeq: after }) }
+              // 默认只读：GET 不再顺手抢单（否则谁点开看一下就把行的 attempts 加一，拉 5 次直接 failed）。
+              // 真正的 adapter 要传 ?lease=1 才拿租约。
+              body = { ok: true, items: outboxList(db, { channel, afterSeq: after, claim: url.searchParams.get('lease') === '1' }) }
             } else if (path === '/workitems') {
               const status = url.searchParams.get('status') || undefined
               body = { ok: true, items: listWorkItems(db, { status, limit: 100 }) }
@@ -3531,6 +3686,32 @@ export function apply(ctx, config) {
             }
           }
         } catch (err) { log('备份作业异常：' + describeError(err)) }
+        // 异地备份：每周一次，spawn 独立进程跑（SSH 阻塞不能进主循环）；失败写事件
+        try {
+          const bcfg = cfg.backup || {}
+          const days = Number(bcfg.offsiteDays) || 7
+          if (bcfg.offsite !== false) {
+            const last = db.prepare("SELECT MAX(ts) AS ts FROM events WHERE type IN ('backup.offsite.ok','backup.offsite.failed')").get().ts
+            const due = !last || Date.now() - Number(last) >= days * 86400000
+            // 失败重试冷却 6 小时：脚本缺失/网络不通时不要每个看门狗周期都拉一次子进程
+            // （没有这个冷却，一台没有异地凭据的机器会每 15 分钟起一个注定失败的 node）
+            const retryCooldownMs = 6 * 3600 * 1000
+            const cooledDown = Date.now() - Number(state.lastOffsiteTryAt || 0) > retryCooldownMs
+            if (due && cooledDown) {
+              const rootDir = dirname(dirname(fileURLToPath(import.meta.url)))
+              const script = join(rootDir, 'tools', 'backup-offsite.mjs')
+              if (!existsSync(script)) {
+                state.lastOffsiteTryAt = Date.now()
+                log('异地备份跳过：找不到 ' + script + '（这台机器没配异地推送；可设 backup.offsite=false 关掉）')
+              } else {
+                state.lastOffsiteTryAt = Date.now()
+                const child = spawn(process.execPath, [script], { detached: true, stdio: 'ignore', env: process.env })
+                child.unref()
+                log('异地备份已触发（每 ' + days + ' 天一次，后台进程）')
+              }
+            }
+          }
+        } catch (err) { log('异地备份触发失败：' + describeError(err)) }
         refreshResources()
         fireDueSchedules()
         // 租约维护：过期清掉；任务终态后释放（1 小时窗口内的终态任务）

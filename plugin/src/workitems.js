@@ -1,7 +1,11 @@
 // WorkItem 状态机：全系统唯一允许改任务状态的地方。
 // 规则：先写事件、再改投影，同一事务；每次转移必须带 reason；done 只能经 finish()。
+import { createHash } from 'node:crypto'
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { appendEvent } from './events.js'
 import { withTransaction } from './db.js'
+import { armAfterTask } from './scheduler.js'
 import { ACTOR, EVENT_TYPE, ITEM_STATUS, OWNER_DEFAULT, TERMINAL_STATUS, TRANSITIONS } from './types.js'
 
 const COLUMNS = [
@@ -272,6 +276,11 @@ function applyTransition(db, id, to, opts = {}) {
     payload: { from, to, reason, ...opts.payload, columns },
   })
 
+  // after_task 计划：任务进入终态时 arm 锚点计划（scheduler.js 里 armAfterTask 此前零调用，这里补上）
+  if (TERMINAL_STATUS.includes(to)) {
+    try { armAfterTask(db, id, { now: ts }) } catch { /* 失败不影响状态转移 */ }
+  }
+
   return getWorkItem(db, id)
 }
 
@@ -309,17 +318,16 @@ export function normalizeReviewMode(value, fallback = 'self') {
 }
 
 /**
- * 提交校验：必须有证据；验收项不得留未勾选。
- * 目的：把「完成」从一句话变成可核对的结构，空证据 = 无效提交。
+ * 提交校验：必须有证据。
+ * 验收项（acceptance）是给「验收人」的清单，不是一个提交闸门——
+ * 工人没有任何工具能去勾 acceptance[].done，早先在这里硬拦「未勾选」，
+ * 结果凡是带验收清单的任务永远提交不上去，只能反复重试到 failed（2026-12-06 周报任务就是这么挂的）。
+ * 所以这里只校验证据；验收项留给 self 模式的返回结构 / auto 模式的验收员去核对。
  */
 export function validateSubmission({ acceptance = [], evidence = [] } = {}) {
   const evidenceList = Array.isArray(evidence) ? evidence.filter((e) => e && (e.ref || e.summary)) : []
   if (!evidenceList.length) {
     return { ok: false, reason: '提交必须带 evidence（产物路径 / 命令输出摘要 / 文本证据），空证据不算完成' }
-  }
-  const open = (Array.isArray(acceptance) ? acceptance : []).filter((a) => a && a.done !== true)
-  if (open.length) {
-    return { ok: false, reason: '还有未勾选的验收项：' + open.map((a) => a.text || a.id).join('；') }
   }
   return { ok: true }
 }
@@ -410,6 +418,30 @@ export function rejectWorkItem(db, id, { reason = '', by = ACTOR.OWNER } = {}) {
   })
 }
 
+/** 产物路径 → 绝对路径：相对路径按任务 workspace 解析。 */
+function resolveArtifactPath(p, workspace) {
+  const s = String(p || '').trim()
+  if (!s) return null
+  if (isAbsolute(s)) return s
+  return workspace ? join(workspace, s) : s
+}
+
+/** 流式计算 sha256（分块读，不把大文件整块读进内存）。 */
+function sha256File(path) {
+  const fd = openSync(path, 'r')
+  const h = createHash('sha256')
+  const buf = Buffer.alloc(64 * 1024)
+  try {
+    let n = 0
+    while ((n = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      h.update(buf.subarray(0, n))
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return h.digest('hex')
+}
+
 export function finishWorkItem(db, id, { result, artifacts = [], evidence = null, acceptance = null, reviewMode = null } = {}) {
   return withTransaction(db, () => {
     if (evidence !== null || acceptance !== null || reviewMode !== null) {
@@ -423,11 +455,33 @@ export function finishWorkItem(db, id, { result, artifacts = [], evidence = null
       payload: { result: result ?? '', artifacts },
     })
     const metrics = stampMetrics(db, id, true)
+    const workspace = item.workspace || null
     for (const p of Array.isArray(artifacts) ? artifacts : []) {
       try {
+        const abs = resolveArtifactPath(String(p), workspace)
+        if (!abs) continue
+        let size = null
+        let sha = null
+        try {
+          const st = statSync(abs)
+          size = st.size
+          sha = sha256File(abs)
+        } catch (e) {
+          // 文件不存在/不可读：size/sha256 记 NULL，并写一条缺失事件。
+          // 注：任务要求写 file.missing 事件类型，但 types.js 白名单里没有它，且约束只允许改 index.js / workitems.js，
+          // 所以这里用现有 error 类型 + payload.missing 兜底（语义等价）。
+          appendEvent(db, {
+            type: EVENT_TYPE.ERROR,
+            ownerId: item.ownerId,
+            workitemId: id,
+            channel: item.sourceChannel,
+            actor: ACTOR.WORKER,
+            payload: { missing: true, path: abs, reason: String((e && e.message) || e) },
+          })
+        }
         db.prepare(
-          'INSERT OR IGNORE INTO artifacts (id, workitem_id, path, kind, size, sha256, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?)',
-        ).run('art_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), id, String(p), 'file', Date.now())
+          'INSERT OR IGNORE INTO artifacts (id, workitem_id, path, kind, size, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run('art_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), id, abs, 'file', size, sha, Date.now())
       } catch { /* ignore */ }
     }
     appendEvent(db, {

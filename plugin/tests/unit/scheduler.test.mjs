@@ -5,6 +5,7 @@ import {
   armAfterTask, claimOccurrence, createSchedule, dueSchedules, getSchedule,
   listSchedules, occurrenceCount, removeSchedule, setScheduleStatus,
 } from '../../src/scheduler.js'
+import { createWorkItem, finishWorkItem, transition } from '../../src/workitems.js'
 
 const T0 = Date.parse('2026-11-27T10:00:00Z') // 18:00 Asia/Shanghai
 
@@ -83,5 +84,20 @@ test('计划：after_task 等锚点任务完成才产生 next_run_at', () => {
   assert.equal(n, 1)
   const armed = getSchedule(db, s.id)
   assert.equal(armed.nextRunAt, T0 + 300 * 1000)
+  db.close()
+})
+
+test('计划：任务终态（finish）自动 arm 锚点 after_task', () => {
+  const db = fresh()
+  const { item } = createWorkItem(db, { channel: 'gui', peer: 'owner', msgId: 'm_anchor', kind: 'task' })
+  transition(db, item.id, 'triaged', { reason: 'r' })
+  transition(db, item.id, 'queued', { reason: 'r' })
+  transition(db, item.id, 'running', { reason: 'dispatch' })
+  const s = createSchedule(db, { title: '收尾', kind: 'after_task', anchorTaskId: item.id, delayS: 60, template: tpl, now: T0 })
+  assert.equal(s.nextRunAt, null)
+  finishWorkItem(db, item.id, { result: 'done' })
+  const armed = getSchedule(db, s.id)
+  assert.ok(armed.nextRunAt != null, '锚点任务完成后 after_task 应被 arm')
+  assert.ok(armed.nextRunAt > T0)
   db.close()
 })

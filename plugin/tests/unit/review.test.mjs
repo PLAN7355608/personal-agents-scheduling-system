@@ -19,15 +19,27 @@ function fresh() {
   return openDb()
 }
 
-test('提交校验：空证据一律不通过', () => {
+test('提交校验：空证据不通过；验收清单不再当提交闸门（工人没有勾选工具）', () => {
   assert.equal(validateSubmission({ acceptance: [], evidence: [] }).ok, false)
   assert.equal(validateSubmission({ acceptance: [], evidence: [{ kind: 'file', ref: '/x.docx' }] }).ok, true)
   const r = validateSubmission({
     acceptance: [{ id: 'a1', text: '有手机号', done: false }],
     evidence: [{ kind: 'file', ref: '/x.xlsx' }],
   })
-  assert.equal(r.ok, false)
-  assert.match(r.reason, /未勾选/)
+  assert.equal(r.ok, true)
+})
+
+test('带验收清单也能提交（回归：2026-12-06 周报任务因未勾选反复被拒、重试 8 次后 failed）', () => {
+  const db = fresh()
+  const id = runningItem(db)
+  const r = submitWorkItem(db, id, {
+    result: '按清单做完了',
+    evidence: [{ kind: 'file', ref: '/out/周报.md', summary: '覆盖 29 份' }],
+    acceptance: [{ id: 'a1', text: '覆盖全部 29 份', done: false }],
+    reviewMode: 'self',
+  })
+  assert.equal(r.submitted, true)
+  assert.equal(getWorkItem(db, id).status, 'done')
 })
 
 test('self 模式：提交即完成，证据落库', () => {

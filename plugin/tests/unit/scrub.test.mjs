@@ -23,6 +23,11 @@ test('打码：常见 key/口令/私钥形态被抹掉，保留 sha 前缀', () 
   }
 })
 
+test('打码：中文散文里提一句 token= 不误报，但 X_API_KEY=… 仍命中', () => {
+  assert.equal(hasSecret('保留 header 与 ?token= 两条原有路径（默认不收紧）'), false)
+  assert.equal(hasSecret('export QWEN_API_KEY=sk-test-abc'), true)
+})
+
 test('打码：普通文本/路径/人名不动', () => {
   const plain = '把示例名单整理成 xlsx，放在 E:\\work\\a.txt'
   assert.equal(hasSecret(plain), false)
@@ -60,3 +65,4 @@ test('擦除：scan 找到、apply 擦掉、再 scan 归零；任务原文也处
   assert.match(row.intent, /已打码/)
   db.close()
 })
+

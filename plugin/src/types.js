@@ -114,6 +114,8 @@ export const EVENT_TYPE = Object.freeze({
   LEDGER_SCRUBBED: 'ledger.scrubbed',
   BACKUP_OK: 'backup.ok',
   BACKUP_FAILED: 'backup.failed',
+  BACKUP_OFFSITE_OK: 'backup.offsite.ok',
+  BACKUP_OFFSITE_FAILED: 'backup.offsite.failed',
   SESSION_ERROR: 'session.error',
   CHANNEL_HEALTH: 'channel.health',
   BUDGET_CONSUMED: 'budget.consumed',
@@ -140,6 +142,7 @@ export const ACTOR = Object.freeze({
   WORKER: 'worker',
   SYSTEM: 'system',
 });
+
 
 
 

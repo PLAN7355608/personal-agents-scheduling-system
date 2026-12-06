@@ -6,6 +6,54 @@ import { EVENT_TYPE } from './types.js'
 
 const ALLOWED_TYPES = new Set(['profile', 'fact', 'episode', 'artifact'])
 
+// ---- 查询清洗 / 分词（修「整段自然语言原样丢给 FTS5 MATCH → 中文必零命中」）----
+// FTS5 语法字符与操作符一律先剔除，避免 MATCH 抛 fts5: syntax error。
+const FTS_SYNTAX_CHARS = /["*()^:\-]/g
+const FTS_OPERATORS = /\b(NEAR|OR|AND|NOT)\b/gi
+const TERM_SPLIT = /[\s,，。；;、！!？?（）()【】\[\]"'“”‘’·…—]+/
+const MAX_QUERY_TERMS = 8
+
+/** 把任意 query 切成「可安全拼进 MATCH 的词」，去重、丢弃单字符噪声，最多取前 N 个。 */
+export function queryTerms(query, max = MAX_QUERY_TERMS) {
+  const cleaned = String(query || '')
+    .replace(FTS_SYNTAX_CHARS, ' ')
+    .replace(FTS_OPERATORS, ' ')
+  const out = []
+  for (const raw of cleaned.split(TERM_SPLIT)) {
+    const t = raw.trim()
+    if (!t || t.length < 2) continue
+    if (out.includes(t)) continue
+    out.push(t)
+    if (out.length >= max) break
+  }
+  return out
+}
+
+/** FTS5 短语：整体加双引号，内部双引号转义。 */
+function ftsPhrase(term) {
+  return '"' + String(term).replace(/"/g, '""') + '"'
+}
+
+/** LIKE 通配符转义（配合 SQL 里的 ESCAPE '\'）。 */
+function escapeLike(s) {
+  return String(s).replace(/[\\%_]/g, (m) => '\\' + m)
+}
+
+/**
+ * 中文长词（无空格自然语言）兜底：切成 3 字滑窗，供最后一级 LIKE 用。
+ * 例：「默认打印机是啥」→ 默认打 / 印机是 / 机是啥（trigram 索引也正好是 3 字粒度）。
+ */
+function cjkNgrams(term, size = 3) {
+  const s = String(term || '')
+  if (!/[\u4e00-\u9fff]/.test(s) || s.length <= size) return []
+  const out = []
+  for (let i = 0; i + size <= s.length; i++) {
+    const g = s.slice(i, i + size)
+    if (!out.includes(g)) out.push(g)
+  }
+  return out
+}
+
 function newId() {
   return 'mem_' + Date.now().toString(36) + randomUUID().replace(/-/g, '').slice(0, 8)
 }
@@ -58,9 +106,12 @@ export function remember(db, {
 export function forget(db, { ownerId = 'owner', query } = {}) {
   const q = String(query || '').trim()
   if (!q) throw new Error('忘掉什么？query 不能为空')
-  const like = '%' + q + '%'
+  // 纯通配符（% _ \）会命中全部行：直接拒绝，别把整库记忆清空
+  if (/^[%_\\]+$/.test(q)) throw new Error('query 不能只由通配符组成（% _ \\），请给出具体关键词')
+  const like = '%' + escapeLike(q) + '%'
   const rows = db.prepare(
-    `SELECT id FROM memories WHERE owner_id = ? AND deleted_at IS NULL AND (text LIKE ? OR key LIKE ? OR tags LIKE ?)`,
+    `SELECT id FROM memories WHERE owner_id = ? AND deleted_at IS NULL
+       AND (text LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')`,
   ).all(ownerId, like, like, like)
   const now = Date.now()
   for (const row of rows) {
@@ -79,28 +130,45 @@ export function forget(db, { ownerId = 'owner', query } = {}) {
 
 export function recall(db, { ownerId = 'owner', query = '', limit = 5 } = {}) {
   const max = Math.max(1, Math.min(20, Number(limit) || 5))
-  const q = String(query || '').trim()
-  if (!q) {
+  const terms = queryTerms(query)
+  if (!terms.length) {
     return db.prepare(
       `SELECT * FROM memories WHERE owner_id = ? AND deleted_at IS NULL AND superseded_by IS NULL
         ORDER BY created_at DESC LIMIT ?`,
     ).all(ownerId, max).map(snapshot)
   }
+  // 1) FTS5：每个词加双引号做短语匹配，词间 AND（不再把整段原文当一个 token）
   try {
+    const match = terms.map(ftsPhrase).join(' AND ')
     const rows = db.prepare(
       `SELECT m.* FROM memories_fts f JOIN memories m ON m.rowid = f.rowid
         WHERE memories_fts MATCH ? AND m.owner_id = ? AND m.deleted_at IS NULL AND m.superseded_by IS NULL
         ORDER BY rank LIMIT ?`,
-    ).all(q, ownerId, max)
+    ).all(match, ownerId, max)
     if (rows.length) return rows.map(snapshot)
   } catch {
     /* FTS 语法不认就退化 */
   }
-  const like = '%' + q + '%'
-  return db.prepare(
-    `SELECT * FROM memories WHERE owner_id = ? AND deleted_at IS NULL AND superseded_by IS NULL
-      AND (text LIKE ? OR key LIKE ? OR tags LIKE ?) ORDER BY created_at DESC LIMIT ?`,
-  ).all(ownerId, like, like, like, max).map(snapshot)
+  // 2) 退化：按「分词后的词」逐个 LIKE（OR），不再用整段原文
+  const likeRows = (words) => {
+    if (!words.length) return []
+    const clauses = words.map(() => "(text LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')")
+    const args = []
+    for (const t of words) {
+      const like = '%' + escapeLike(t) + '%'
+      args.push(like, like, like)
+    }
+    return db.prepare(
+      `SELECT * FROM memories WHERE owner_id = ? AND deleted_at IS NULL AND superseded_by IS NULL
+        AND (${clauses.join(' OR ')}) ORDER BY created_at DESC LIMIT ?`,
+    ).all(ownerId, ...args, max).map(snapshot)
+  }
+  const byTerm = likeRows(terms)
+  if (byTerm.length) return byTerm
+  // 3) 兜底：中文长词（无空格自然语言）切 3 字滑窗再 LIKE，避免「整句当一个词 → 必零命中」
+  const grams = []
+  for (const t of terms) for (const g of cjkNgrams(t)) if (!grams.includes(g)) grams.push(g)
+  return grams.length ? likeRows(grams) : []
 }
 
 /** 注入用：profile 全量（受字数限制）+ 最近的 fact。注入不是真相，只是提示。 */

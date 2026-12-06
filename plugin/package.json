@@ -1,6 +1,6 @@
 {
   "name": "dsh-secretary-core",
-  "version": "0.0.1",
+  "version": "0.6.0",
   "private": true,
   "description": "个人 Agent 秘书 v0 内核：WorkItem 状态机 + 事件账本 + 派单 + 只读面板接口；附 Relay / Worker 两个 preset 与右下角只读药丸。",
   "type": "module",

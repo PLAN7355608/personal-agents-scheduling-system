@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { openDb } from '../../src/db.js'
 import { listBoard, normalizeKind, postBoard, removeBoard } from '../../src/board.js'
 
-const T0 = Date.parse('2026-11-27T10:00:00Z')
+// 用「相对现在」的基准时间：写死历史日期会踩保鲜期（note 7 天），过一天就全过期、测试必挂
+const T0 = Date.now() - 60_000
 
 test('黑板：贴一条能读回来，空文本被拒', () => {
   const db = openDb()

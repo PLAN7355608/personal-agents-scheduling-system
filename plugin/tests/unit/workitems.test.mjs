@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { openDb } from '../../src/db.js'
 import { readEvents } from '../../src/events.js'
 import {
@@ -44,18 +47,25 @@ test('createWorkItem：同一 msgId 幂等，不产生第二个任务', () => {
 
 test('合法链路：intake→triaged→queued→running→done（经 finish）', () => {
   const db = fresh()
-  const { item } = make(db)
-  transition(db, item.id, 'triaged', { reason: 'judge: 是任务' })
-  transition(db, item.id, 'queued', { reason: 'route: default' })
-  transition(db, item.id, 'running', { reason: 'dispatch worker' })
-  const done = finishWorkItem(db, item.id, { result: '已把 A 整理成 B', artifacts: ['/out/b.md'] })
-  assert.equal(done.status, 'done')
-  assert.equal(done.result, '已把 A 整理成 B')
+  const dir = mkdtempSync(join(tmpdir(), 'pass-art-'))
+  const art = join(dir, 'b.md')
+  writeFileSync(art, 'hello')
+  try {
+    const { item } = make(db)
+    transition(db, item.id, 'triaged', { reason: 'judge: 是任务' })
+    transition(db, item.id, 'queued', { reason: 'route: default' })
+    transition(db, item.id, 'running', { reason: 'dispatch worker' })
+    const done = finishWorkItem(db, item.id, { result: '已把 A 整理成 B', artifacts: [art] })
+    assert.equal(done.status, 'done')
+    assert.equal(done.result, '已把 A 整理成 B')
 
-  const types = readEvents(db, { workitemId: item.id }).map((e) => e.type)
-  assert.deepEqual(types, ['item.created', 'item.state', 'item.state', 'item.state', 'item.state', 'item.finished', 'item.metrics'])
-  assert.equal(summaryCounts(db).done, 1)
-  db.close()
+    const types = readEvents(db, { workitemId: item.id }).map((e) => e.type)
+    assert.deepEqual(types, ['item.created', 'item.state', 'item.state', 'item.state', 'item.state', 'item.finished', 'item.metrics'])
+    assert.equal(summaryCounts(db).done, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    db.close()
+  }
 })
 
 test('非法转移：intake 直接到 running 被拒绝', () => {

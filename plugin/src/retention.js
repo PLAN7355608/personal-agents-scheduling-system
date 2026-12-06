@@ -12,7 +12,9 @@ export const PURGEABLE_TYPES = [
   'delivery.decided',
   'delivery.pending',
   'lane.routed',
-  'item.metrics',
+  // item.metrics 故意不在这里：rebuildProjection 要靠它重建 workitems.metrics，
+  // 明细一旦删掉指标就永久消失（测试环境周报 2026-12-06 实测：19 个任务已经中招）。
+  // 它每个任务只有一条，留着成本极低，丢投影依据的代价很高。
 ]
 
 /** 运维噪音（不属于任何任务）：只按天数清，不聚合。 */

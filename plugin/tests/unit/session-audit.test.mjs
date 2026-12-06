@@ -1,6 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { extractHumanGuidance } from '../../src/session-audit.js'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+import { auditWorkerGuidance, extractHumanGuidance } from '../../src/session-audit.js'
+import { openDb } from '../../src/db.js'
+import { appendEvent } from '../../src/events.js'
 
 function userMsg(text, time = Date.now()) {
   return { type: 'user/message', time, data: { content: [{ type: 'text', text }] } }
@@ -61,6 +67,37 @@ test('旁路审计：带附件的消息也算人工指导', () => {
   const out = extractHumanGuidance([ev])
   assert.equal(out.length, 1)
   assert.ok(out[0].preview.includes('docx'))
+})
+
+test('旁路审计：同一会话里的人工指导只记一次（跨多个任务不重复）', () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-audit-'))
+  const sessionId = 'session-test-dedupe'
+  const dir = join(home, 'sessions', '--tmp--', sessionId)
+  mkdirSync(dir, { recursive: true })
+  const lines = [
+    { type: 'session', id: sessionId, createdAt: Date.now(), cwd: home, agentPreset: 'secretary-worker' },
+    { type: 'user/message', time: Date.now(), data: { content: [{ type: 'text', text: '把标题改短一点' }] } },
+  ].map((o) => JSON.stringify(o)).join('\n') + '\n'
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(lines, 'utf8')))
+
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const db = openDb()
+  try {
+    const write = (workitemId) => auditWorkerGuidance(db, {
+      sessionId, workitemId, ownerId: 'owner', channel: 'gui', appendEvent, since: 0,
+    })
+    assert.equal(write('wi_first'), 1)
+    // 同一会话的下一单再审计：这句话已经记过，不该再写一遍
+    assert.equal(write('wi_second'), 0)
+    const n = db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'worker.user_message'").get().n
+    assert.equal(n, 1)
+  } finally {
+    db.close()
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(home, { recursive: true, force: true })
+  }
 })
 
 test('旁路审计：运行时的审批策略变更通知不算人工指导', () => {

@@ -171,9 +171,25 @@
         workerApprovalPolicy: ask
         guiNotify: { enabled: false }
         # 花费账本单价（CNY/百万 token）；default 用于未指定模型的任务
+        # 数值来源（2026-12-04 查官方价，均为中国大陆 API 空闲/标准档）：
+        #   DeepSeek 官方 https://api-docs.deepseek.com/zh-cn/quick_start/pricing/ （高峰时段翻倍）
+        #   智谱 bigmodel.cn/pricing · MiniMax platform.minimaxi.com/docs/pricing/overview
+        #   月之暗面 kimi.com/resources/kimi-k3-1-pro-pricing · 阿里云百炼 model-studio/model-pricing
         cost:
           rates:
             default: { inputPerM: 1.08, outputPerM: 4.32, cacheReadPerM: 0.0216 }
+            "deepseek-official/deepseek-flash": { inputPerM: 1, outputPerM: 4, cacheReadPerM: 0.02 }
+            "deepseek-account/deepseek-flash": { inputPerM: 1, outputPerM: 4, cacheReadPerM: 0.02 }
+            "deepseek-official/deepseek-v4-pro": { inputPerM: 4.5, outputPerM: 13.5, cacheReadPerM: 0.15 }
+            "deepseek-account/deepseek-v4-pro": { inputPerM: 4.5, outputPerM: 13.5, cacheReadPerM: 0.15 }
+            "zai/glm-5.4": { inputPerM: 8, outputPerM: 28, cacheReadPerM: 2 }
+            "zai/glm-5.3": { inputPerM: 8, outputPerM: 28, cacheReadPerM: 2 }
+            "moonshotai-cn/kimi-k3.1-pro": { inputPerM: 13, outputPerM: 68, cacheReadPerM: 1.3 }
+            "moonshotai-cn/kimi-k3.1-pro-highspeed": { inputPerM: 13, outputPerM: 68, cacheReadPerM: 1.3 }
+            "moonshotai-cn/kimi-k3": { inputPerM: 13, outputPerM: 68, cacheReadPerM: 1.3 }
+            "qwen/qwen4-max": { inputPerM: 10, outputPerM: 30, cacheReadPerM: 0.5 }
+            "qwen/qwen3.8-max": { inputPerM: 10, outputPerM: 30, cacheReadPerM: 0.5 }
+            "minimax-cn/MiniMax-M4": { inputPerM: 5, outputPerM: 20, cacheReadPerM: 0.3 }
         waitDefaultSec: 45
         waitMaxSec: 120
         dispatchDelayMs: 8000

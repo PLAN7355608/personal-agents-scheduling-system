@@ -38,10 +38,11 @@ test('保留：聚合后明细消失、rollup 事件留下、状态事件保留'
   const before = readEvents(db, { workitemId: id }).length
   const r = applyRollup(db, { candidates: findRollupCandidates(db, { olderThanMs: 7 * 86400000, now: T0 }), now: T0 })
   assert.equal(r.rolled, 1)
-  // 4 条工具明细 + 1 条 item.metrics（也是可聚合的重复摘要）
-  assert.equal(r.deleted, 5)
+  // 4 条工具明细被聚合掉；item.metrics 要留着（rebuildProjection 靠它重建指标）
+  assert.equal(r.deleted, 4)
   const after = readEvents(db, { workitemId: id })
   assert.equal(after.some((e) => e.type === 'worker.tool'), false)
+  assert.equal(after.some((e) => e.type === 'item.metrics'), true)
   assert.equal(after.some((e) => e.type === 'item.trace.rollup'), true)
   assert.equal(after.some((e) => e.type === 'item.state'), true)
   assert.ok(after.length < before)

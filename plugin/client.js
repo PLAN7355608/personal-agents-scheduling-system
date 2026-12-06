@@ -43,16 +43,31 @@ window.__ModuleLoader__.load({
       return Object.assign(h, extra || {})
     }
 
-    // 今日/本月花费一行：token 数含 cache 读/写；金额没配单价（0）时显示「未计价」
+    // 今日/本月花费一行：主显示 tokensWithCache（含 cache 读/写），旁边小字保留 input+output 对照。
+    // 拿不到 tokensWithCache 时退回旧逻辑（input+output+cache），兜底到 0，绝不显示 undefined/NaN。
+    // 金额没配单价（0）时显示「未计价」。
     function costText(label, c) {
+      const safe = (v) => { const n = Number(v); return isFinite(n) && n >= 0 ? n : 0 }
+      const io = safe(c && c.input) + safe(c && c.output)
+      const ioFallback = safe(c && c.tokens) // 旧字段 tokens = input+output
+      const ioTotal = io > 0 ? io : ioFallback
+      const cacheR = safe(c && c.cacheRead)
+      const cacheW = safe(c && c.cacheWrite)
+      // 主数字：优先 tokensWithCache；没有就退回 input+output+cache
       const tok = c && c.tokensWithCache != null
-        ? Number(c.tokensWithCache)
-        : Number((c && c.tokens) || 0) + Number((c && c.cacheRead) || 0) + Number((c && c.cacheWrite) || 0)
-      const cache = (Number((c && c.cacheRead) || 0) + Number((c && c.cacheWrite) || 0)) > 0
-        ? '（含缓存读 ' + Number(c.cacheRead || 0) + '/写 ' + Number(c.cacheWrite || 0) + '）'
+        ? safe(c.tokensWithCache)
+        : ioTotal + cacheR + cacheW
+      const cache = (cacheR + cacheW) > 0
+        ? '（含缓存读 ' + cacheR + '/写 ' + cacheW + '）'
         : ''
-      const price = Number((c && c.costCny) || 0) > 0 ? '/¥' + Number(c.costCny).toFixed(2) : '/未计价'
-      return label + ' ' + tok + ' tok' + cache + price
+      const price = safe(c && c.costCny) > 0 ? '/¥' + Number(c.costCny).toFixed(2) : '/未计价'
+      return { label, tok, ioTotal, cache, price }
+    }
+    function costLine(label, c) {
+      const r = costText(label, c)
+      return h('span', { key: label },
+        r.label + ' ' + r.tok + ' tok' + r.cache + r.price,
+        h('span', { style: { fontSize: 9, color: C.dim, marginLeft: 4 } }, '（io ' + r.ioTotal + '）'))
     }
 
     const C = {
@@ -322,6 +337,7 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
       const [showAll, setShowAll] = React.useState(false)
       const [detail, setDetail] = React.useState(null)
       const [busyId, setBusyId] = React.useState('')
+      const [dismissedErr, setDismissedErr] = React.useState('')
       const counts = (data && data.counts) || {}
       const active = (data && data.active) || []
       const lanes = (data && data.lanes) || []
@@ -337,6 +353,8 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
       const nActive = active.length
       const nNeeds = needs.length
       const tone = err ? C.bad : (nNeeds > 0 ? C.warn : C.ok)
+      // 错误提示条：可关闭，但新错误来了会重新出现；成功时 err='' 自动消失
+      const showErrBanner = !!err && err !== dismissedErr
 
       const openDetail = async (id) => {
         if (detail && detail.id === id) { setDetail(null); return }
@@ -445,17 +463,42 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
             h('div', { style: { fontSize: 13, fontWeight: 600 } }, '个人 Agent 秘书'),
             h('div', { style: { fontSize: 11, color: C.dim } }, '点任务看详情'),
           ),
+          // 请求/视图错误：顶部红字提示，可关闭（✕），成功自动消失；不弹窗、不打断操作
+          showErrBanner
+            ? h('div', {
+                style: {
+                  display: 'flex', alignItems: 'flex-start', gap: 6,
+                  marginBottom: 8, padding: '6px 8px', borderRadius: 8,
+                  background: 'rgba(255,122,122,0.10)', border: '1px solid rgba(255,122,122,0.30)',
+                },
+              },
+              h('div', {
+                style: {
+                  flex: 1, fontSize: 10.5, color: C.bad, lineHeight: 1.4,
+                  display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical',
+                  overflow: 'hidden', wordBreak: 'break-all',
+                },
+                title: err,
+              }, '⚠ 请求失败：' + err),
+              h('span', {
+                onClick: () => setDismissedErr(err),
+                title: '关闭（下次轮询失败会再出现）',
+                style: { fontSize: 10.5, color: C.dim, cursor: 'pointer', flexShrink: 0, padding: '0 2px' },
+              }, '✕'))
+            : null,
           h('div', { style: { fontSize: 11.5, color: C.dim, marginBottom: 8 } },
             '在办 ' + nActive + ' · 干活线 ' + activeLanes + ' · 需要人 ' + nNeeds + ' · 完成 ' + (counts.done || 0) +
             ' · 失败 ' + (counts.failed || 0) + ' · 卡住 ' + (counts.blocked || 0)),
           h('div', { style: { fontSize: 10.5, color: (data && data.system && data.system.overloaded) ? C.warn : C.dim, marginBottom: 6 } },
-            costText('今日', costToday) +
-            ' ｜ ' + costText('本月', costMonth) +
-            (data && data.system
-              ? ' ｜ 内存 ' + (data.system.memUsedPercent == null ? '—' : data.system.memUsedPercent + '%') +
-                ' · 工人 ' + (data.workers || 0) + '/' + (data.system.concurrency == null ? '?' : data.system.concurrency) +
-                (data.system.overloaded ? ' · 过载中' : '')
-              : '')),
+            costLine('今日', costToday),
+            ' ｜ ',
+            costLine('本月', costMonth),
+            data && data.system
+              ? h('span', null,
+                  ' ｜ 内存 ' + (data.system.memUsedPercent == null ? '—' : data.system.memUsedPercent + '%') +
+                  ' · 工人 ' + (data.workers || 0) + '/' + (data.system.concurrency == null ? '?' : data.system.concurrency) +
+                  (data.system.overloaded ? ' · 过载中' : ''))
+              : null),
           ((data && data.alerts) || []).length
             ? h('div', { style: { marginBottom: 6 } },
                 (data.alerts || []).slice(0, 4).map((a, i) => h('div', Object.assign({
@@ -536,9 +579,6 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
               style: tabStyle(showAll),
             }, '看全部（含最近结束）')),
           h(TreeAndLanes, { C, h, openDetail, detailId: detail && detail.id }),
-          err
-            ? h('div', { style: { fontSize: 11.5, color: C.bad, marginBottom: 6 } }, '接口错误：' + err)
-            : null,
           httpResults.length
             ? h('div', { style: { marginBottom: 6 } },
                 h('div', { style: { fontSize: 11, color: C.ok, marginBottom: 2 } }, '外部入口的结果：'),

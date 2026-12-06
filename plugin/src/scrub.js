@@ -13,7 +13,8 @@ const SECRET_PATTERNS = [
   // JWT（三段 base64url）
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
   // key=value 形式的口令
-  /\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token)\s*[:=]\s*["']?[^\s"',;]{6,}/gi,
+  // 只认「像值」的 ASCII（避免中文散文里提一句 token= 就误报）
+  /\b[A-Za-z0-9_]*(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9._\-\/+=]{6,}/gi,
   // 私钥块
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
 ]
@@ -126,3 +127,5 @@ export function scrubLedger(db, { since = null, before = null, workitemId = null
   }
   return { events, workitems }
 }
+
+

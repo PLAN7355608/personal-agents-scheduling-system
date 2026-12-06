@@ -471,6 +471,32 @@ export function getSchemaVersion(db) {
   return row ? Number(row.value) : 0
 }
 
+/**
+ * 记忆全文索引：确保用 trigram tokenizer（支持中文子串）。
+ * 历史迁移 v1 建的 memories_fts 没指定 tokenizer（默认 unicode61，中文整串一个 token → 检索必零命中）。
+ * 这里做**幂等**修复：已带 trigram 就直接返回；否则 DROP + 重建 + 从 memories 回填。
+ * 不改历史迁移 SQL、不动 schema 版本，旧库打开时自动重建，新库第一次 open 也会走到这里。
+ */
+export function ensureMemoriesFtsTrigram(db) {
+  let sql = ''
+  try {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'").get()
+    sql = row && row.sql ? String(row.sql) : ''
+  } catch { /* 读不到就当作需要重建 */ }
+  if (sql && /tokenize\s*=\s*'trigram'/i.test(sql)) return { changed: false }
+  db.exec('BEGIN')
+  try {
+    db.exec('DROP TABLE IF EXISTS memories_fts;')
+    db.exec("CREATE VIRTUAL TABLE memories_fts USING fts5(text, tags, content='memories', content_rowid='rowid', tokenize='trigram');")
+    db.exec("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');")
+    db.exec('COMMIT')
+  } catch (err) {
+    try { db.exec('ROLLBACK') } catch { /* ignore */ }
+    throw err
+  }
+  return { changed: true }
+}
+
 export function migrate(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`)
   let current = getSchemaVersion(db)
@@ -500,6 +526,8 @@ export function migrate(db) {
   if (current !== SCHEMA_VERSION) {
     throw new Error(`schema 版本不匹配：库=${current} 代码=${SCHEMA_VERSION}（只加不删，按迁移处理）`)
   }
+  // 迁移跑完后再做一次幂等的索引修复（老库/新库都会走到；已是 trigram 则 no-op）
+  ensureMemoriesFtsTrigram(db)
   return current
 }
 

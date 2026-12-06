@@ -112,9 +112,11 @@ export function auditWorkerGuidance(db, { sessionId, workitemId, ownerId, channe
   if (!guidance.length) return 0
   const seen = new Set()
   try {
+    // 按「会话」去重，不是按任务：同一条线连续几单共用同一个工人会话，
+    // 按任务去重会把同一句人工指导重复写进该会话最近每一单的账本里。
     for (const row of db.prepare(
-      "SELECT payload FROM events WHERE workitem_id = ? AND type = 'worker.user_message'",
-    ).all(workitemId)) {
+      "SELECT payload FROM events WHERE type = 'worker.user_message' AND (session_id = ? OR workitem_id = ?)",
+    ).all(sessionId, workitemId)) {
       try {
         const p = JSON.parse(row.payload)
         if (p && p.hash) seen.add(String(p.hash))
