@@ -139,7 +139,7 @@ export function claimOccurrence(db, schedule, { now = Date.now(), tz = null } = 
   return withTransaction(db, () => {
     const updated = db.prepare(
       'UPDATE schedules SET next_run_at = ?, last_fired_at = ?, last_evaluated_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?',
-    ).run(computeNext(sched, scheduledFor, tz), now, now, now, sched.id, sched.version)
+    ).run(computeNextForClaim(sched, scheduledFor, tz, now), now, now, now, sched.id, sched.version)
     if (!Number(updated.changes)) return { claimed: false, reason: '被别的进程认领了（version 不匹配）' }
     try {
       db.prepare(
@@ -164,6 +164,22 @@ export function computeNext(sched, firedAt, tz = null) {
     }
   }
   return null // at / after_task 都是一次性
+}
+
+/**
+ * 认领时算下一次。catchup='skip'（默认，工具层写死的就是它）：停机期间错过的格子不逐格补跑——
+ * 本格认领后若下一次仍落在过去，直接跳到「now 之后的第一格」。
+ * 修的是周报 2026-12-14 风险 14：回拨 1 小时 + 5 分钟 cron 连续 8 次认领 next_run_at 仍在过去（无界重放），
+ * 且 catchup 此前是死字段（存了没人读）。catchup='all' 保留逐格重放（显式选择，语义写进文档）。
+ */
+function computeNextForClaim(sched, firedAt, tz, now) {
+  let next = computeNext(sched, firedAt, tz)
+  if (next !== null && next <= now && String(sched.catchup || 'skip') === 'skip') {
+    try {
+      next = nextCronAt({ cron: sched.cron, tz: tz || sched.tz || 'Asia/Shanghai', from: now })
+    } catch { /* 算不出来就保留原值，由 tick 置 suspended */ }
+  }
+  return next
 }
 
 /** 触发后把 occurrence 指到建出来的任务。 */

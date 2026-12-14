@@ -14,7 +14,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { getSchemaVersion, openDb } from './src/db.js'
 import { appendEvent, countEvents, readEvents } from './src/events.js'
 import {
-  acceptWorkItem, cancelWorkItem, createWorkItem, finishWorkItem, failWorkItem, getWorkItem, isTerminal, listMergeMembers, mergeWorkItems,
+  acceptWorkItem, cancelWorkItem, createWorkItem, finishWorkItem, failWorkItem, getWorkItem, isTerminal, listMergeMembers, mergeWorkItems, recoverWorkItem,
   normalizeReviewMode, rejectWorkItem, REVIEW_MODES, submitWorkItem, validateSubmission, splitMerged,
   listWorkItems, rebuildProjection, summaryCounts, transition,
 } from './src/workitems.js'
@@ -52,14 +52,14 @@ import { modelFromEvents, summarizeSeed, trimSeedEvents } from './src/seed.js'
 import { describeSessions } from './src/session-catalog.js'
 import { checkWorkspace, clampPermission } from './src/permission-policy.js'
 import { ledgerStats, runRetention } from './src/retention.js'
-import { laneStepGapMs, probeProgress, progressThresholdMs, sessionLogMtime } from './src/progress.js'
+import { inFlightToolSince, laneStepGapMs, lastInFlightToolName, probeProgress, progressThresholdMs, sessionLogMtime } from './src/progress.js'
 import { backupNow, backupStatus, newestBackup, rotateBackups } from './src/backup.js'
 import { scanLedger, scrubLedger } from './src/scrub.js'
 import { auditWorkerGuidance, sessionHasManualInput } from './src/session-audit.js'
 import { addRevision, countRevisions, latestRevision, scanRecentFiles } from './src/revisions.js'
 import { costFor, costTotals, estimateCost, extractUsage, recordUsage } from './src/cost.js'
 import { countPendingToolRequests, createToolRequest, decideToolRequest, escalateToolRequest, getToolRequest, revokeToolGrant, toolGrant, hasToolGrant, learnedToolGrant, listToolRequests, toolRequestForbidden } from './src/tool-requests.js'
-import { pickDuplicate } from './src/dedupe.js'
+import { isDedupeActiveStatus, pickDuplicate } from './src/dedupe.js'
 import { JUDGE_KIND, judgeToolDecision } from './src/judge.js'
 import { composeReply } from './src/language.js'
 import { backfillBoardExpiry, expireBoard, listBoard, postBoard, removeBoard } from './src/board.js'
@@ -135,8 +135,11 @@ const DEFAULTS = {
   workerDefaultSelection: null,
   defaultScopeMode: 'suggest',
   projects: [],
+  // 工人会话是否 pin 到 DSH 侧栏的全局置顶集合：PASS 建的工人会话不是用户从 UI 打开的，
+  // 不 pin 的话任务结束后会从侧栏「未分组」里消失（官方语义的 pin，用户可自己 unpin）
+  pinWorkerSessions: true,
   // 验收：self 提交即完成 | auto/model 只读核对 | owner 等主人点
-  review: { mode: 'self', provider: 'deepseek-account', model: 'deepseek-flash', timeoutMs: 20000 },
+  review: { mode: 'self', provider: 'deepseek-account', model: 'deepseek-flash', timeoutMs: 20000, maxTokens: 1600, retries: 1 },
   // 资源并发：内存硬闸门 + CPU 软上限（详见 13 号设计文档）
   resources: { maxConcurrentWorkers: 4, reserveMB: 512, peakMB: 700, cpuFactor: 0.6, confirmRounds: 3 },
 }
@@ -938,13 +941,12 @@ export function apply(ctx, config) {
 
   // ---------------- 工具 ----------------
   // 派单去重（create_task 工具与 HTTP POST /tasks 共用）：同一工作区已有「在办」同类任务就复用。
-  // blocked 只在 24h 内算「在办」，7 天前卡死的 blocked 单不再挡新单。
+  // blocked 是终态错误态，不参与判重——僵尸单不能挡新单（16/16 reusedFrom 指向 blocked 的教训）。
   function findDuplicateWorkitem(cwd, text) {
-    const cutoff = Date.now() - 24 * 3600 * 1000
     const rows = db.prepare(
-      "SELECT id, status, intent FROM workitems WHERE workspace = ? AND (status IN ('intake','triaged','queued','running','waiting_human') OR (status = 'blocked' AND updated_at > ?)) ORDER BY created_at DESC LIMIT 50",
-    ).all(cwd, cutoff)
-    return pickDuplicate(rows, text)
+      "SELECT id, status, intent FROM workitems WHERE workspace = ? ORDER BY created_at DESC LIMIT 50",
+    ).all(cwd)
+    return pickDuplicate(rows.filter((r) => isDedupeActiveStatus(r.status)), text)
   }
 
   ctx.tools.register(defineTool({
@@ -965,6 +967,7 @@ export function apply(ctx, config) {
       model: { type: 'string', description: '可选：指定工人模型，格式 provider/model（如 zai/glm-5.3、moonshotai-cn/kimi-k3）。不填则按 topic/配置/默认走' },
       notify: { type: 'boolean', description: '可选：这一单完成后是否回灌到当前对话（覆盖全局 guiNotify 开关）' },
       force: { type: 'boolean', description: '可选：确实要再派一单同类任务时传 true（绕过去重）' },
+      msg_id: { type: 'string', description: '可选：来源消息 id（幂等键）。同一条消息重复投递会返回已有单，不重复建单' },
       acceptance: { type: 'string', description: '可选：验收清单，每行一条（如「名单里 60 人都有手机号」「格式按文档规范」）。验收模式非 self 时工人必须逐条完成并提交证据' },
       review_mode: { type: 'string', description: '可选：self（提交即完成）| auto（只读模型核对）| owner（等主人点）| model（预留）。不填按线/全局默认' },
     },
@@ -1112,11 +1115,12 @@ export function apply(ctx, config) {
           : null
         sourceSessionId = initiator && initiator.id ? String(initiator.id) : null
       } catch { /* ignore */ }
-      const { item } = createWorkItem(db, {
+      const { item, created } = createWorkItem(db, {
         ownerId: cfg.ownerId,
         channel: 'gui',
         peer: cfg.ownerId,
         kind: 'task',
+        msgId: args?.msg_id ? String(args.msg_id) : null,
         intent: text,
         inputs: parseFiles(args?.files),
         permission: perm.permission,
@@ -1135,6 +1139,10 @@ export function apply(ctx, config) {
         sourceSessionId,
         notify: args?.notify === true ? true : false,
       })
+      if (!created) {
+        // 幂等：同一条来源消息重复投递，返回已有单
+        return { ok: true, reused: true, idempotent: true, workitem_id: item.id, status: item.status, message: '同一条消息已建过单（' + item.id + '），不再重复' }
+      }
       if (perm.downgraded) {
         try {
           appendEvent(db, { type: EVENT_TYPE.PERMISSION_DOWNGRADED, ownerId: cfg.ownerId, workitemId: item.id, actor: ACTOR.KERNEL, payload: { from: perm.from, to: perm.permission, ceiling: perm.ceiling } })
@@ -1626,9 +1634,16 @@ export function apply(ctx, config) {
       scope: { type: 'string', description: '批准范围：once（默认）| lane | global' },
     },
     output: JSON_OUTPUT,
-    async execute(args) {
+    async execute(args, exec) {
       const id = String(args?.request_id || '').trim()
       if (!id) return { ok: false, message: 'request_id 不能为空' }
+      // 审批只能主人侧发起：工人会话一律拒，不依赖守卫（守卫是 fail-open 的，这里自己再挡一次）
+      try {
+        const sid = agentSessionId(exec)
+        if (sid && db.prepare("SELECT 1 AS x FROM sessions WHERE id = ? AND role = 'worker' LIMIT 1").get(sid)) {
+          return { ok: false, message: '工人会话无权审批工具申请（不能自己批自己）' }
+        }
+      } catch { /* 查不到就按主人侧处理 */ }
       try {
         const r = decideToolRequest(db, id, {
           approve: args?.approve !== false,
@@ -1721,7 +1736,7 @@ export function apply(ctx, config) {
     output: JSON_OUTPUT,
     async execute() {
       const counts = summaryCounts(db)
-      const active = listWorkItems(db, { limit: 20 }).filter((w) => !isTerminal(w.status))
+      const active = listWorkItems(db, { activeOnly: true, limit: 20 })
       const needsHuman = active.filter((w) => w.needsHuman)
       return {
         ok: true,
@@ -1794,6 +1809,26 @@ export function apply(ctx, config) {
               message: '验收未通过，已退回继续改：' + (verdict.reason || ''),
             }
           }
+          // 验收器不可用 / 模型输出解析不了：不是工人的错，保留 submitted 并升级人工
+          try {
+            const wk = getWorkItem(db, id) || item
+            appendEvent(db, {
+              ownerId: cfg.ownerId,
+              workitemId: id,
+              channel: wk.sourceChannel || null,
+              actor: ACTOR.KERNEL,
+              type: EVENT_TYPE.REVIEW_UNAVAILABLE,
+              payload: {
+                reason: verdict.reason,
+                model: verdict.model || null,
+                raw: (verdict.raw || '').slice(0, 300),
+              },
+            })
+          } catch (err) {
+            // 审计事件写失败不能反过来把升级人工的路径打断（needs_human 必须照样置）
+            log('review.unavailable 事件写入失败（不影响升级人工）：' + describeError(err))
+          }
+          try { db.prepare('UPDATE workitems SET needs_human = 1, updated_at = ? WHERE id = ?').run(Date.now(), id) } catch { /* 老库没有该列也不影响 */ }
         }
 
         await notifyDelivery(item, 'submitted')
@@ -1864,11 +1899,23 @@ export function apply(ctx, config) {
       try {
         if (action === 'accept') {
           if (!id) return { ok: false, message: 'workitem_id 不能为空' }
-          const item = acceptWorkItem(db, id, { note: String(args?.note || ''), by: ACTOR.OWNER })
+          const before = getWorkItem(db, id)
+          if (!before) return { ok: false, message: '任务不存在：' + id }
+          // blocked / failed 的“人工认领”：给内核自己的故障兜底（验收器解析失败、看门狗误判等）
+          const recoverable = before.status === 'blocked' || before.status === 'failed'
+          const item = recoverable
+            ? recoverWorkItem(db, id, { note: String(args?.note || '内核故障兜底'), by: ACTOR.OWNER })
+            : acceptWorkItem(db, id, { note: String(args?.note || ''), by: ACTOR.OWNER })
           await notifyDelivery(item, 'done')
           laneReleaseAndPump(item.laneId)
           backfillLane(item)
-          return { ok: true, workitem_id: id, status: item.status, message: '已验收通过：' + id }
+          return {
+            ok: true,
+            workitem_id: id,
+            status: item.status,
+            recovered: recoverable,
+            message: (recoverable ? '已人工认领（原状态 ' + before.status + '）：' : '已验收通过：') + id,
+          }
         }
         if (action === 'reject') {
           if (!id) return { ok: false, message: 'workitem_id 不能为空' }
@@ -2848,6 +2895,7 @@ export function apply(ctx, config) {
         let row = null
         let w = null
         let delCommand = ''
+        let deleteGrantId = null
         if (sid) {
           row = db.prepare("SELECT workitem_id FROM sessions WHERE id = ? AND role = 'worker' ORDER BY rowid DESC LIMIT 1").get(sid)
           // 查不到 sessions 行但会话是工人预设：仍按工人处理（绑定为空 → 无 stop/租约/授权，但白名单与系统边界照拦）
@@ -2881,13 +2929,21 @@ export function apply(ctx, config) {
                 maxFilesAuto: (cfg.deletionGuard && cfg.deletionGuard.maxFilesAuto) || 50,
               })
             }
+            // 删除转审批建的申请名叫 file.delete；按同一个键查批准（原来守卫查的是 bash/pwsh，批了也不生效）
+            let deleteGrant = { allow: false, source: null, id: null }
+            try {
+              deleteGrant = toolGrant(db, { tool: 'file.delete', workitemId: row && row.workitem_id ? row.workitem_id : null, laneId, ownerId: cfg.ownerId })
+            } catch { deleteGrant = { allow: false } }
             worker = {
               status,
               takeover: ended ? manualTakeover(sid, w) : false,
               leaseConflict,
               hasGrant: hasToolGrant(db, { tool: name, workitemId: row ? row.workitem_id : null, laneId }),
+              hasDeleteGrant: !!deleteGrant.allow,
+              consumeDeleteGrant: deleteGrant.allow && deleteGrant.source === 'once',
               deletion,
             }
+            deleteGrantId = deleteGrant.allow ? deleteGrant.id : null
           }
         }
         const decision = evaluateGuard({ toolName: name, args: rawArgs, worker, isRelay: preset === cfg.relayPreset })
@@ -2937,6 +2993,15 @@ export function apply(ctx, config) {
             },
           })
           log('删除放行：count=' + decision.audit.count + ' bytes=' + decision.audit.bytes)
+        }
+        if (decision.consumedDeleteGrant && deleteGrantId) {
+          // once 级批准只管一次删除：用掉就收回，下次再删要重新确认
+          try {
+            const used = revokeToolGrant(db, { id: deleteGrantId, ownerId: cfg.ownerId })
+            if (used.ok) {
+              appendEvent(db, { type: EVENT_TYPE.TOOL_GRANT_REVOKED, ownerId: cfg.ownerId, workitemId: row ? row.workitem_id : null, actor: ACTOR.KERNEL, payload: { id: deleteGrantId, tool: 'file.delete', reason: 'once 批准已用于一次删除，自动收回' } })
+            }
+          } catch { /* 收不回不影响这次放行 */ }
         }
         return undefined
       } catch (err) {
@@ -3113,11 +3178,12 @@ export function apply(ctx, config) {
               } catch { /* ignore */ }
               // 建任务（与 create_task 工具同一条路）
               const scoped = inferScope({ text, cfg, lane })
-              const { item } = createWorkItem(db, {
+              const { item, created } = createWorkItem(db, {
                 ownerId: cfg.ownerId,
                 channel: 'gui',
                 peer: cfg.ownerId,
                 kind: 'task',
+                msgId: body.msg_id ? String(body.msg_id) : null,
                 intent: text,
                 inputs: Array.isArray(body.files) ? body.files.map((p) => ({ path: String(p) })) : [],
                 permission: perm.permission,
@@ -3131,6 +3197,9 @@ export function apply(ctx, config) {
                 topic: body.topic ? String(body.topic) : classifyTopic(text),
                 model: body.model ? String(body.model) : null,
               })
+              if (!created) {
+                return send(res, 200, { ok: true, reused: true, idempotent: true, workitem_id: item.id, status: item.status, message: '同一条消息已建过单，不再重复' })
+              }
               if (perm.downgraded) {
                 try {
                   appendEvent(db, { type: EVENT_TYPE.PERMISSION_DOWNGRADED, ownerId: cfg.ownerId, workitemId: item.id, actor: ACTOR.KERNEL, payload: { from: perm.from, to: perm.permission, ceiling: perm.ceiling, via: 'http' } })
@@ -3395,7 +3464,7 @@ export function apply(ctx, config) {
               const days = Math.max(1, Math.min(90, Number(url.searchParams.get('days')) || 14))
               body = { ok: true, ...statsSummary(db, { ownerId: cfg.ownerId, days }), suggestions: divisionSuggestions(db, { ownerId: cfg.ownerId, days }).suggestions }
             } else if (path === '/panel') {
-              const active = listWorkItems(db, { limit: 50 }).filter((w) => !isTerminal(w.status))
+              const active = listWorkItems(db, { activeOnly: true, limit: 50 })
               const runningCount = db.prepare("SELECT COUNT(*) AS n FROM workitems WHERE status = 'running'").get()
               const guidanceCounts = {}
               const revisionCounts = {}
@@ -3625,16 +3694,29 @@ export function apply(ctx, config) {
         for (const row of running) {
           const logMtime = sessionLogMtime(row.session_id)
           const lastProgress = Math.max(Number(row.last_event || 0), Number(logMtime || 0))
-          const threshold = progressThresholdMs({ p50StepGapMs: laneStepGapMs(db, row.lane_id) })
+          // 模型兜底：workitems.model 常为空（模型钉在线/主题上），用线模型补，慢模型给更宽阈值
+          let model = row.model || null
+          if (!model && row.lane_id) {
+            try { model = (db.prepare('SELECT model FROM lanes WHERE id = ?').get(row.lane_id) || {}).model || null } catch { /* ignore */ }
+          }
+          const threshold = progressThresholdMs({ p50StepGapMs: laneStepGapMs(db, row.lane_id), model })
+          // 有在飞工具调用（已 start 未 result）就不算死：慢不是死
+          const inFlight = inFlightToolSince(db, row.id, Date.now() - 60 * 60 * 1000)
+          const inFlightTool = inFlight ? lastInFlightToolName(db, row.id, Date.now() - 60 * 60 * 1000) : null
           const probe = probeProgress({
             lastProgressAt: lastProgress,
             dispatchedAt: Number(row.dispatched_at || row.updated_at),
             now: Date.now(),
             thresholdMs: threshold,
             absoluteCapMs,
+            inFlight,
           })
           if (!probe.stale) continue
-          transition(db, row.id, ITEM_STATUS.BLOCKED, { reason: 'worker ' + probe.reason, payload: { needsHuman: true } })
+          transition(db, row.id, ITEM_STATUS.BLOCKED, {
+            reason: 'worker ' + probe.reason,
+            // 判死时记下最后在飞的工具：复盘分得清「慢」和「死」
+            payload: { needsHuman: true, lastInFlightTool: inFlightTool, inFlight: inFlight === true },
+          })
           closeWorkerSessions(row.id)
           const timedOut = getWorkItem(db, row.id)
           await notifyDelivery(timedOut, 'blocked')

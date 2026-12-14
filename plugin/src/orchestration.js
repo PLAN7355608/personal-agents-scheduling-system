@@ -40,6 +40,8 @@ export function planDispatch({ admission = null, item = null, lane = null } = {}
  *     leaseConflict,        文件写租约冲突 { holder, target }（null = 无冲突/不适用）
  *     hasGrant,             hasToolGrant()：该工具是否已有批准授权
  *     deletion,             analyzeDeletionCommand() 结果（bash/pwsh 才需要传）
+ *     hasDeleteGrant,       对 file.delete 有有效批准（删除转审批建的申请就是这个名字）
+ *     consumeDeleteGrant,   该批准是 once（只管一次）：放行后返回 consumedDeleteGrant，调用方负责把它用掉
  *   }
  *   isRelay               会话是否 Relay 预设
  * 返回：
@@ -84,6 +86,17 @@ export function evaluateGuard({ toolName = '', args = null, worker = null, isRel
         return { verdict: 'block', category: 'delete-deny', reason: String(del.reason || ''), message: '删除被拒绝：' + del.reason + '。把要删的清单先发给主人确认，或改到工作区内。' }
       }
       if (del.action === 'escalate') {
+        // 审批键对齐：删除转审批建的是 file.delete 申请；主人批准过（本任务 once 或本线 lane）就放行并留审计。
+        // once 批准只管一次：告诉调用方用掉它（consumedDeleteGrant），下次再删要重新确认。
+        if (worker.hasDeleteGrant) {
+          const used = evaluateCommonChecks({ name, args, isRelay })
+          if (used.verdict !== 'allow') return used
+          return {
+            verdict: 'allow',
+            audit: { targets: Array.isArray(del.targets) ? del.targets : [], count: del.count || 0, bytes: del.bytes || 0 },
+            ...(worker.consumeDeleteGrant ? { consumedDeleteGrant: true } : {}),
+          }
+        }
         return { verdict: 'escalate', reason: String(del.reason || ''), targets: Array.isArray(del.targets) ? del.targets : [] }
       }
       // allow：不直接返回，继续走后面的通用检查（与原实现的落穿一致），审计信息由调用方写事件

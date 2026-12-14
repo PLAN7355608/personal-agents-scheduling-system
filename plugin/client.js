@@ -171,6 +171,38 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
   const [data, setData] = React.useState(null)
   const [err, setErr] = React.useState('')
   const [board, setBoard] = React.useState(null)
+  const [boardDraft, setBoardDraft] = React.useState('')
+  const [boardPosting, setBoardPosting] = React.useState(false)
+  const [boardError, setBoardError] = React.useState('')
+  const fetchBoard = async () => {
+    const r = await fetch('/secretary/v1/board?limit=40', { headers: authHeaders() })
+    if (!r.ok) throw new Error('HTTP ' + r.status)
+    return r.json()
+  }
+  const postBoardNote = async () => {
+    const text = boardDraft.trim()
+    if (!text || boardPosting) return
+    setBoardPosting(true)
+    setBoardError('')
+    try {
+      const res = await fetch('/secretary/v1/board', {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ kind: 'note', text }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || !json.ok || !json.post) throw new Error(String(json.error || json.reason || ('HTTP ' + res.status)))
+      setBoardDraft('')
+      // POST 回包就是完整贴子：先本地插入，无需等下一次 GET，立即出现在列表顶部。
+      setBoard((prev) => Object.assign({}, prev, { ok: true, posts: [json.post, ...((prev && prev.posts) || [])] }))
+      // 再用 GET 对齐服务端的 pinned/归档排序；失败也不撤掉刚才已成功的贴子。
+      try { setBoard(await fetchBoard()) } catch { /* 已成功的 POST 不受影响 */ }
+    } catch (e) {
+      setBoardError(String((e && e.message) || e))
+    } finally {
+      setBoardPosting(false)
+    }
+  }
   React.useEffect(() => {
     if (!view) return
     let alive = true
@@ -178,8 +210,7 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
       .then((r) => r.json())
       .then((j) => { if (alive) { setData(j); setErr('') } })
       .catch((e) => { if (alive) setErr(String((e && e.message) || e)) })
-    fetch('/secretary/v1/board?limit=40', { headers: authHeaders() })
-      .then((r) => r.json())
+    fetchBoard()
       .then((j) => { if (alive) setBoard(j) })
       .catch(() => { /* 黑板读不到不影响其他视图 */ })
     return () => { alive = false }
@@ -295,18 +326,49 @@ function TreeAndLanesInner({ C, h, openDetail, detailId }) {
   const kindLabel = { note: '记', fact: '事实', todo: '待办', decision: '决定', blocked: '卡点' }
   const boardView = () => {
     const posts = (board && board.posts) || []
-    if (!posts.length) return h('div', { style: { fontSize: 11, color: C.dim } }, '黑板还是空的。工人在任务里贴结论后会出现在这里。')
     const laneName = {}
     for (const g of (data && data.groups) || []) laneName[g.id] = g.label
-    return h('div', { style: { maxHeight: 200, overflow: 'auto' } }, posts.map((p) => h('div', {
-      key: p.id,
-      style: { marginBottom: 5, padding: '3px 6px', borderRadius: 6, background: 'rgba(255,255,255,0.04)' },
-    },
-    h('div', { style: { fontSize: 9.6, color: C.dim } },
-      (kindLabel[p.kind] || p.kind) + (p.pinned ? ' · 钉住' : '') +
-      (p.laneId ? ' · ' + (laneName[p.laneId] || '线 ' + String(p.laneId).slice(5, 13)) : ' · 全局') +
-      ' · ' + new Date(p.createdAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })),
-    h('div', { style: { fontSize: 11, color: C.fg, whiteSpace: 'pre-wrap' } }, String(p.text || '').slice(0, 300)))))
+    return h('div', null,
+      // 面板发一条全局 note；kind 固定 note，长内容仍按后端 4000 字上限截在输入层。
+      h('div', { style: { display: 'flex', gap: 6, marginBottom: 6 } },
+        h('input', {
+          value: boardDraft,
+          onChange: (e) => setBoardDraft(e.target.value),
+          onKeyDown: (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); postBoardNote() }
+          },
+          placeholder: '贴一条全局 note…',
+          title: '发到共享黑板（kind=note，全局），Enter 提交',
+          maxLength: 4000,
+          disabled: boardPosting,
+          style: {
+            flex: 1, minWidth: 0, fontSize: 10.5, color: C.fg,
+            background: 'rgba(255,255,255,0.04)', border: '1px solid ' + C.border,
+            borderRadius: 6, padding: '4px 7px', outline: 'none',
+          },
+        }),
+        h('span', {
+          onClick: () => { if (!boardPosting && boardDraft.trim()) postBoardNote() },
+          style: {
+            flexShrink: 0, fontSize: 10.5, padding: '4px 9px', borderRadius: 6,
+            cursor: boardPosting || !boardDraft.trim() ? 'default' : 'pointer',
+            color: boardPosting || !boardDraft.trim() ? C.dim : C.accent,
+            background: 'rgba(142,168,255,0.10)', border: '1px solid ' + C.border,
+            opacity: boardPosting ? 0.6 : 1,
+          },
+        }, boardPosting ? '发帖中…' : '贴 note')),
+      boardError ? h('div', { style: { fontSize: 10.5, color: C.bad, marginBottom: 5 } }, '发帖失败：' + boardError) : null,
+      !posts.length
+        ? h('div', { style: { fontSize: 11, color: C.dim } }, '黑板还是空的。工人在任务里贴结论后会出现在这里。')
+        : h('div', { style: { maxHeight: 200, overflow: 'auto' } }, posts.map((p) => h('div', {
+            key: p.id,
+            style: { marginBottom: 5, padding: '3px 6px', borderRadius: 6, background: 'rgba(255,255,255,0.04)' },
+          },
+          h('div', { style: { fontSize: 9.6, color: C.dim } },
+            (kindLabel[p.kind] || p.kind) + (p.pinned ? ' · 钉住' : '') +
+            (p.laneId ? ' · ' + (laneName[p.laneId] || '线 ' + String(p.laneId).slice(5, 13)) : ' · 全局') +
+            ' · ' + new Date(p.createdAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })),
+          h('div', { style: { fontSize: 11, color: C.fg, whiteSpace: 'pre-wrap' } }, String(p.text || '').slice(0, 300))))))
   }
   return h('div', { style: { marginBottom: 8 } },
     h('div', { style: { display: 'flex', gap: 6, marginBottom: 6 } }, tab('tree', '任务树'), tab('lanes', '泳道'), tab('board', '黑板')),

@@ -118,6 +118,21 @@ test('守卫五类：终态停手 / 文件租约 / 系统边界 / 工人越权 /
   assert.match(dd.message, /删除被拒绝：拒绝删除根目录/)
   const de = evaluateGuard({ toolName: 'pwsh', args: { command: 'rm -r x' }, worker: { ...base, status: 'running', deletion: { kind: 'delete', action: 'escalate', reason: '超过阈值', targets: ['a', 'b'] } } })
   assert.equal(de.verdict, 'escalate')
+  // 审批键错位修复：主人批准过 file.delete（once，本任务）→ 这次删除放行并带审计，且告诉调用方「用掉这次批准」
+  const used = evaluateGuard({ toolName: 'pwsh', args: { command: 'rm -r x' }, worker: { ...base, status: 'running', hasDeleteGrant: true, consumeDeleteGrant: true, deletion: { kind: 'delete', action: 'escalate', reason: '超过阈值', targets: ['a', 'b'], count: 2, bytes: 20 } } })
+  assert.equal(used.verdict, 'allow')
+  assert.deepEqual(used.audit, { targets: ['a', 'b'], count: 2, bytes: 20 })
+  assert.equal(used.consumedDeleteGrant, true)
+  // lane 级批准：放行但不消耗（有效期内这条线都能删）
+  const laneGrant = evaluateGuard({ toolName: 'pwsh', args: { command: 'rm -r x' }, worker: { ...base, status: 'running', hasDeleteGrant: true, consumeDeleteGrant: false, deletion: { kind: 'delete', action: 'escalate', reason: '超过阈值', targets: ['a'], count: 1, bytes: 10 } } })
+  assert.equal(laneGrant.verdict, 'allow')
+  assert.equal(laneGrant.consumedDeleteGrant, undefined)
+  // 没批准 file.delete：即使有 bash 的授权也仍然转审批（授权不跨键）
+  const noKey = evaluateGuard({ toolName: 'pwsh', args: { command: 'rm -r x' }, worker: { ...base, status: 'running', hasGrant: true, deletion: { kind: 'delete', action: 'escalate', reason: '超过阈值', targets: ['a'] } } })
+  assert.equal(noKey.verdict, 'escalate')
+  // deny 不受批准影响
+  const stillDeny = evaluateGuard({ toolName: 'pwsh', args: { command: 'rm /' }, worker: { ...base, status: 'running', hasDeleteGrant: true, consumeDeleteGrant: true, deletion: { kind: 'delete', action: 'deny', reason: '拒绝删除根目录' } } })
+  assert.equal(stillDeny.verdict, 'block')
   assert.equal(de.reason, '超过阈值')
   assert.deepEqual(de.targets, ['a', 'b'])
   const da = evaluateGuard({ toolName: 'pwsh', args: { command: 'rm y.png' }, worker: { ...base, status: 'running', deletion: { kind: 'delete', action: 'allow', targets: ['E:/ws/y.png'], count: 1, bytes: 10 } } })

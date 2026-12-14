@@ -1,5 +1,12 @@
 // 派单去重：同一工作区里已经有同类在办任务时，不再新建一单。
 
+/** 参与近似度判重的「在办」状态。blocked 是终态错误态，不参与——僵尸单不能挡新单。 */
+export const DEDUPE_ACTIVE_STATUSES = ['intake', 'triaged', 'queued', 'running', 'waiting_human']
+
+export function isDedupeActiveStatus(status) {
+  return DEDUPE_ACTIVE_STATUSES.includes(String(status))
+}
+
 export function normalizeIntent(text) {
   return String(text || '')
     .toLowerCase()

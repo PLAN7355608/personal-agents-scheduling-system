@@ -61,3 +61,45 @@ test('Linux 提权命令识别：sudo/systemctl 改状态/crontab 写入/裸设�
   assert.equal(escalationReason('cat /etc/hosts'), null)
   assert.equal(escalationReason('node plugin/tests/run.mjs'), null)
 })
+
+test('crontab 规则：只读列举与「只是提到 crontab」放行，真写入才拦', () => {
+  const read = [
+    'crontab -l',
+    'crontab -u lab -l',
+    'crontab --help',
+    'crontab -h',
+    'crontab -l > /tmp/cron.txt',
+    // 只读命令，命令行里出现 crontab 字样
+    "sed -n '80,115p' /home/lab/pass/plugin/src/protected.js | grep -n crontab",
+    "sed -n '/crontab/,+2p' src/protected.js",
+    'grep crontab -n src/protected.js',
+    'grep -n crontab -A3 src/protected.js',
+    'cat /etc/crontab',
+    'echo "run crontab -e later"',
+    'bash -c "crontab -l"',
+  ]
+  const write = [
+    'crontab -e',
+    'crontab -r',
+    'crontab -er',
+    'crontab -',
+    'crontab file.txt',
+    'crontab -u lab file.txt',
+    'crontab -u lab -e',
+    'crontab -uroot -r',
+    'echo "* * * * * x" | crontab -',
+    '(crontab -l; echo "* * * * * x") | crontab -',
+    'crontab<file.txt',
+    'crontab  -e',
+    'sudo crontab -l >/dev/null; crontab -e',
+  ]
+  for (const c of read) assert.equal(escalationReason(c), null, '只读被误拦：' + c)
+  for (const c of write) assert.match(String(escalationReason(c)), /定时任务/, '真写入没拦：' + c)
+  // -l 与文件名互斥：出现了 -l 就是列举，后面的文字不当成文件
+  assert.equal(escalationReason('crontab -l extra'), null)
+  // PowerShell：反引号是转义符，不是命令分隔符；说明文字里提到 crontab 不算调用
+  assert.equal(protectedBoundaryReason('pwsh', { command: 'Write-Output "误拦 `crontab -l` 与 `crontab file.txt`"' }), null)
+  // 同样的文字按 bash 解析时，引号后面算命令位置（保守：字符串里的写入形态仍会拦）
+  assert.ok(protectedBoundaryReason('bash', { command: 'echo "crontab file.txt"' }))
+  assert.ok(protectedBoundaryReason('pwsh', { command: 'crontab file.txt' }))
+})

@@ -228,7 +228,7 @@ function applyTransition(db, id, to, opts = {}) {
   if (!row) throw new Error(`任务不存在：${id}`)
   const from = row.status
   const allowed = TRANSITIONS[from] ?? []
-  if (!allowed.includes(to)) {
+  if (!allowed.includes(to) && opts.force !== true) {
     throw new Error(`非法状态转移：${from} → ${to}（允许：${allowed.join(', ') || '无'}）`)
   }
   const reason = opts.reason && String(opts.reason).trim()
@@ -373,6 +373,38 @@ export function submitWorkItem(db, id, {
       payload: { result, artifacts, evidence, reviewMode: mode },
     })
     return { item: getWorkItem(db, id), submitted: true, reviewMode: mode }
+  })
+}
+
+/**
+ * 人工认领：把 blocked / failed 的任务直接置 done。
+ * 只给「内核自己把人坑了」的情况兜底（例如验收器解析故障把工人反复打回、看门狗误判），
+ * 必须由主人侧调用；写 item.recovered 事件留痕，不伪装成正常验收。
+ */
+export function recoverWorkItem(db, id, { note = '', by = ACTOR.OWNER } = {}) {
+  return withTransaction(db, () => {
+    const row = loadRow(db, id)
+    if (!row) throw new Error(`任务不存在：${id}`)
+    if (row.status !== ITEM_STATUS.BLOCKED && row.status !== ITEM_STATUS.FAILED) {
+      throw new Error(`只有 blocked / failed 能人工认领，当前是 ${row.status}`)
+    }
+    const from = row.status
+    const item = applyTransition(db, id, ITEM_STATUS.DONE, {
+      viaFinish: true,
+      force: true,
+      actor: by,
+      reason: '人工认领（原状态 ' + from + '）' + (note ? '：' + note : ''),
+      payload: { acceptedBy: by, note, recoveredFrom: from },
+    })
+    appendEvent(db, {
+      type: EVENT_TYPE.ITEM_RECOVERED,
+      ownerId: item.ownerId,
+      workitemId: id,
+      channel: item.sourceChannel,
+      actor: by,
+      payload: { from, note },
+    })
+    return getWorkItem(db, id)
   })
 }
 
@@ -522,11 +554,16 @@ export function markNeedsHuman(db, id, { reason, actor = ACTOR.KERNEL } = {}) {
   })
 }
 
-export function listWorkItems(db, { status = null, ownerId = null, limit = 100 } = {}) {
+export function listWorkItems(db, { status = null, ownerId = null, activeOnly = false, limit = 100 } = {}) {
   const where = []
   const args = []
   if (status) { where.push('status = ?'); args.push(status) }
   if (ownerId) { where.push('owner_id = ?'); args.push(ownerId) }
+  // 面板/状态接口必须先排除终态再 LIMIT；否则大量新终态会把老的 blocked/running 挤出窗口。
+  if (activeOnly && TERMINAL_STATUS.length) {
+    where.push('status NOT IN (' + TERMINAL_STATUS.map(() => '?').join(',') + ')')
+    args.push(...TERMINAL_STATUS)
+  }
   args.push(Math.max(1, Math.min(1000, limit)))
   const sql = `SELECT * FROM workitems ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY updated_at DESC LIMIT ?`
   return db.prepare(sql).all(...args).map(snapshot)

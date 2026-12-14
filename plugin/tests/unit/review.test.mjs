@@ -87,11 +87,23 @@ test('owner 模式：驳回回到 running 并记理由', () => {
   db.close()
 })
 
-test('验收：模型输出解析失败按不通过处理', () => {
+test('验收：模型输出解析失败按「无法解析」处理（不判工人错，交人工）', () => {
   assert.deepEqual(parseReview('{"pass":true,"reason":"ok","failed":[]}'), { pass: true, reason: 'ok', failed: [] })
   const bad = parseReview('我觉得可以')
   assert.equal(bad.pass, false)
   assert.equal(bad.unparsed, true)
+  assert.equal(bad.unavailable, true) // 关键：验收器故障不能当工人不通过
+})
+
+test('验收：容忍代码块、前后解释、单引号外包裹', () => {
+  const fenced = parseReview('好的，结论如下：\n```json\n{"pass":false,"reason":"缺证据","failed":["a1"]}\n```\n以上。')
+  assert.equal(fenced.pass, false)
+  assert.deepEqual(fenced.failed, ['a1'])
+  const prose = parseReview('判断：{"pass":true,"reason":"证据齐全","failed":[]} 完毕')
+  assert.equal(prose.pass, true)
+  const nested = parseReview('{"pass":false,"reason":"x {y}","failed":["a2","a3"]}')
+  assert.equal(nested.pass, false)
+  assert.deepEqual(nested.failed, ['a2', 'a3'])
 })
 
 test('验收：提示词里带任务、清单与证据，且标明不可信', () => {

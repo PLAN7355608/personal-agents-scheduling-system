@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { openDb } from '../../src/db.js'
 import { readEvents } from '../../src/events.js'
 import {
-  cancelWorkItem, createWorkItem, finishWorkItem, getWorkItem, listWorkItems,
+  acceptWorkItem, cancelWorkItem, createWorkItem, finishWorkItem, getWorkItem, listWorkItems, recoverWorkItem,
   rebuildProjection, summaryCounts, transition,
 } from '../../src/workitems.js'
 
@@ -42,6 +42,38 @@ test('createWorkItem：同一 msgId 幂等，不产生第二个任务', () => {
   assert.equal(b.created, false)
   assert.equal(a.item.id, b.item.id)
   assert.equal(listWorkItems(db).length, 1)
+  db.close()
+})
+
+test('listWorkItems activeOnly：先过滤终态再 LIMIT，最老 blocked 不被新终态挤掉', () => {
+  const db = fresh()
+  const blockedIds = []
+  // 复刻周报形状：11 条较早的 blocked（都需要人）+ 1 条 running，共 12 条非终态。
+  for (let i = 0; i < 11; i++) {
+    const { item } = make(db, { intent: '较早的 blocked ' + i })
+    transition(db, item.id, 'triaged', { reason: 'r' })
+    transition(db, item.id, 'queued', { reason: 'r' })
+    transition(db, item.id, 'blocked', { reason: '需要人处理', payload: { needsHuman: true } })
+    blockedIds.push(item.id)
+  }
+
+  // 让 60 条更新的终态填满旧实现 LIMIT 50 的窗口。
+  for (let i = 0; i < 60; i++) {
+    const { item } = make(db, { intent: '终态 ' + i })
+    transition(db, item.id, 'cancelled', { reason: '测试终态' })
+  }
+  const { item: running } = make(db, { intent: '仍在运行' })
+  transition(db, running.id, 'triaged', { reason: 'r' })
+  transition(db, running.id, 'queued', { reason: 'r' })
+  transition(db, running.id, 'running', { reason: 'r' })
+
+  const active = listWorkItems(db, { activeOnly: true, limit: 50 })
+  assert.equal(active.length, 12)
+  for (const id of blockedIds) assert.ok(active.some((w) => w.id === id), '最老 blocked 必须保留：' + id)
+  assert.ok(active.some((w) => w.id === running.id), 'running 必须保留')
+  assert.ok(active.every((w) => !['done', 'failed', 'cancelled', 'merged'].includes(w.status)))
+  assert.equal(summaryCounts(db).blocked, 11)
+  assert.equal(active.filter((w) => w.needsHuman).length, summaryCounts(db).blocked)
   db.close()
 })
 
@@ -153,5 +185,23 @@ test('重建投影：metrics 不丢（item.metrics 事件）', () => {
   const after = getWorkItem(db, item.id)
   assert.deepEqual(after.metrics, before.metrics)
   assert.equal(after.sessionId, 'session-x')
+  db.close()
+})
+test('人工认领：blocked/failed 可置 done，且写 item.recovered；普通 accept 仍非法', () => {
+  const db = fresh()
+  const { item } = make(db)
+  transition(db, item.id, 'triaged', { reason: 'r' })
+  transition(db, item.id, 'queued', { reason: 'r' })
+  transition(db, item.id, 'running', { reason: 'r', payload: { sessionId: 'session-x' } })
+  transition(db, item.id, 'blocked', { reason: '看门狗误判' })
+  // 普通验收路径不许从 blocked 直接 done
+  assert.throws(() => acceptWorkItem(db, item.id, { note: 'x' }), /非法状态转移/)
+  const done = recoverWorkItem(db, item.id, { note: '验收器解析故障兜底' })
+  assert.equal(done.status, 'done')
+  const ev = readEvents(db).filter((e) => e.type === 'item.recovered')
+  assert.equal(ev.length, 1)
+  assert.match(JSON.stringify(ev[0].payload), /blocked/)
+  // 已完成的任务不能再认领
+  assert.throws(() => recoverWorkItem(db, item.id, {}), /只有 blocked \/ failed/)
   db.close()
 })

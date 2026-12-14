@@ -24,7 +24,6 @@ export function estimateCost(usage, rate) {
 
 export function recordUsage(db, { workitemId, sessionId = null, usage, costCny = 0, now = Date.now() } = {}) {
   if (!workitemId || !usage) return null
-  const prev = db.prepare('SELECT * FROM cost_usage WHERE workitem_id = ?').get(workitemId)
   const row = {
     input: Number(usage.input || 0),
     output: Number(usage.output || 0),
@@ -32,22 +31,27 @@ export function recordUsage(db, { workitemId, sessionId = null, usage, costCny =
     cacheWrite: Number(usage.cacheWrite || 0),
     costCny: Number(costCny || 0),
   }
-  const merged = prev
-    ? {
-        input: row.input,
-        output: row.output,
-        cacheRead: row.cacheRead,
-        cacheWrite: row.cacheWrite,
-        costCny: row.costCny,
-      }
-    : row
+  // append-only：同一任务多次扫描要累加，不能覆盖——覆盖写会让每行只剩最后一次增量，
+  // 预算闸门读到的是假数（12-06 起只记下真值 1–13%）。
   db.prepare(
     'INSERT INTO cost_usage (workitem_id, session_id, input_tokens, output_tokens, cache_read, cache_write, cost_cny, updated_at) ' +
     'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ' +
-    'ON CONFLICT(workitem_id) DO UPDATE SET session_id=excluded.session_id, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, ' +
-    'cache_read=excluded.cache_read, cache_write=excluded.cache_write, cost_cny=excluded.cost_cny, updated_at=excluded.updated_at',
-  ).run(workitemId, sessionId, merged.input, merged.output, merged.cacheRead, merged.cacheWrite, merged.costCny, now)
-  return merged
+    'ON CONFLICT(workitem_id) DO UPDATE SET session_id=excluded.session_id, ' +
+    'input_tokens = cost_usage.input_tokens + excluded.input_tokens, ' +
+    'output_tokens = cost_usage.output_tokens + excluded.output_tokens, ' +
+    'cache_read = cost_usage.cache_read + excluded.cache_read, ' +
+    'cache_write = cost_usage.cache_write + excluded.cache_write, ' +
+    'cost_cny = cost_usage.cost_cny + excluded.cost_cny, ' +
+    'updated_at = excluded.updated_at',
+  ).run(workitemId, sessionId, row.input, row.output, row.cacheRead, row.cacheWrite, row.costCny, now)
+  const cur = db.prepare('SELECT * FROM cost_usage WHERE workitem_id = ?').get(workitemId)
+  return {
+    input: Number(cur.input_tokens),
+    output: Number(cur.output_tokens),
+    cacheRead: Number(cur.cache_read),
+    cacheWrite: Number(cur.cache_write),
+    costCny: Number(cur.cost_cny),
+  }
 }
 
 export function costTotals(db, { since = 0 } = {}) {

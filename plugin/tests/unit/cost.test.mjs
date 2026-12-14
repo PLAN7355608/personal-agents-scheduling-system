@@ -45,3 +45,18 @@ test('costTotals 汇总 cache 读/写，tokensWithCache 含缓存', () => {
   assert.equal(t.tokensWithCache, 305)
   assert.equal(t.costCny, 0)
 })
+
+test('recordUsage 同一任务多次扫描累加，不覆盖写', () => {
+  const db = openDb(':memory:')
+  recordUsage(db, { workitemId: 'wi_acc', usage: { input: 1000, output: 200 }, costCny: 0.01 })
+  recordUsage(db, { workitemId: 'wi_acc', usage: { input: 500, output: 100 }, costCny: 0.005 })
+  recordUsage(db, { workitemId: 'wi_acc', usage: { input: 300, output: 80 }, costCny: 0.002 })
+  const c = costFor(db, 'wi_acc')
+  assert.equal(c.tokens, 1000 + 200 + 500 + 100 + 300 + 80)
+  assert.ok(Math.abs(c.costCny - (0.01 + 0.005 + 0.002)) < 1e-9)
+  const row = db.prepare('SELECT * FROM cost_usage WHERE workitem_id = ?').get('wi_acc')
+  assert.equal(row.input_tokens, 1800)
+  assert.equal(row.output_tokens, 380)
+  assert.equal(row.cost_cny, 0.017)
+  db.close()
+})

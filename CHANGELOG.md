@@ -4,6 +4,68 @@
 > 每次推送必须同时更新本文件的中英两段，公开仓的版本要**先脱敏再同步**。
 > Cadence: roughly one push per week; the version is bumped **with** the push. Both the Chinese and English sections below are updated together, and the public mirror is desensitized before syncing.
 
+## v0.7.0 — 2026-12-14
+
+### 中文
+
+**自动验收与工人恢复**
+- 自动验收不再把「验收模型输出无法解析」算成工人不通过：解析器容忍代码块/前后解释/嵌套 JSON，失败重试 1 次，预算 400→1600。
+- 验收器不可用时：任务留在 `submitted`，写 `review.unavailable` 事件并置 `needs_human`，不自动通过、也不打回工人。
+- 新增「人工认领」通道：`blocked`/`failed` 的任务可由主人侧直接置 `done`（写 `item.recovered` 留痕），用于内核自身故障兜底。
+
+**工人会话可见性**
+- 派单建/恢复工人会话后自动 `pin` 到工作区置顶集合（`pinWorkerSessions` 默认开、可关），解决空闲工人从侧栏「未分组」消失的问题。
+
+**账本与调度（按周报分派的 P0 修复）**
+- 花费账本：`cost_usage` 从覆盖写改为**累加**，预算闸门读到的数字不再只剩最后一次扫描的增量。
+- 去重：`blocked` 不再算「在办」，僵尸单不再吞新单；新增 `msg_id` 幂等键（工具与 HTTP 均支持，重复消息返回 `reused`）。
+- 进度判定：有工具调用在飞（开始未返回）就不算死；慢模型（qwen/glm/kimi 等）阈值放宽 ×2；判死事件 payload 记 `lastInFlightTool` / `inFlight`。
+- 提示词边界：任务原文、附件、记忆等内容中的 `【…】` 段标记被转义，无法伪造系统段（如 `【完成要求】`、`【工作区】`）。
+
+**面板与守卫**
+- `/panel` 与 `secretary_status` 改为**先过滤终态再截断**，不再出现活动任务被历史终态挤出。
+- 面板黑板支持直接发 note（`POST /secretary/v1/board`）。
+- 守卫命令匹配：修 `crontab` 相关假阳/假阴（只读 `crontab -l` 不再被拦、真正写入会拦）。
+- 审批：删除审批键从 `bash/pwsh` 改为 `file.delete`（批准后重试真正生效，once 级用掉即收回）；工人会话不能审批工具申请。
+
+**测试与运维**
+- 新增装配层集成测试（首次在进程内拉起 `apply()` 跑通主链路）、P0 回归用例、scheduler 冒烟；单测 306 → 341。
+- 新增本地测试环境（VirtualBox + Debian 13 + XFCE，Node 24 + DSH），带本地可视化入口；架构图更新到 v0.6。
+- 兼容 DSH 0.3.0-rc.1 / rc.2；实测报告与升级注意项写入文档（0.3 起 API 需要 cookie 鉴权，`?token=` 直连会 401）。
+
+**已知问题**
+- 工人会话不会被自动挂到对应工作区分组（`attachSession` 官方只覆盖 GUI/导入/定时任务）；现用 `pin` 缓解，修复排入后续版本。
+
+### English
+
+**Auto review & recovery**
+- Auto review no longer blames the worker when the judge output cannot be parsed: the parser tolerates code fences, prose around JSON and nested JSON; one retry; token budget 400 → 1600.
+- When the judge is unavailable the task stays `submitted`, records `review.unavailable` and sets `needs_human` — no auto-pass and no bounce-back.
+- Owner-side recovery: `blocked`/`failed` tasks can be moved to `done` with an `item.recovered` event.
+
+**Worker session visibility**
+- Worker sessions are pinned to the workspace pin set after dispatch/resume (`pinWorkerSessions`, default on, configurable), fixing idle workers disappearing from the sidebar.
+
+**Ledger & scheduling (P0 fixes from the weekly review)**
+- Cost ledger now **accumulates** instead of overwriting (`cost_usage`), so the budget gate reads the real figure.
+- Dedupe: `blocked` is no longer treated as in-flight, so stale blocked tasks stop swallowing new ones; `msg_id` idempotency for both the tool and HTTP entry (duplicates return `reused`).
+- Progress detection: an in-flight tool call (started, not returned) is never judged dead; slow models (qwen/glm/kimi…) get a ×2 threshold; dead-task events carry `lastInFlightTool` / `inFlight`.
+- Prompt boundaries: `【…】` section markers inside task text, attachments and memories are escaped, so they cannot forge system sections (e.g. `【完成要求】`).
+
+**Panel & guard**
+- `/panel` and `secretary_status` filter terminal states before limiting — active tasks are no longer crowded out by history.
+- Panel board can post notes directly (`POST /secretary/v1/board`).
+- Guard fixes for `crontab` false positives/negatives.
+- Approval: the delete approval key is now `file.delete` (once-level grants are consumed after use); worker sessions cannot approve tool requests.
+
+**Tests & operations**
+- Assembly-level integration tests (booting `apply()` in-process), P0 regression tests, scheduler smoke tests; unit tests 306 → 341.
+- Added a local test VM (VirtualBox + Debian 13 + XFCE, Node 24 + DSH) with a local visual entry; architecture diagram updated to v0.6.
+- Compatible with DSH 0.3.0-rc.1 / rc.2 (compatibility report in docs; API calls from 0.3 need cookie auth, `?token=` returns 401).
+
+**Known issue**
+- Worker sessions are still not auto-attached to the matching workspace group (`attachSession` only covers GUI/import/schedules); mitigated by pinning, fix deferred.
+
 ## v0.6.0 — 2026-12-06
 
 ### 中文

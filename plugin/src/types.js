@@ -74,6 +74,7 @@ export const EVENT_TYPE = Object.freeze({
   ITEM_SUBMITTED: 'item.submitted',
   ITEM_REJECTED: 'item.rejected',
   ITEM_ACCEPTED: 'item.accepted',
+  ITEM_RECOVERED: 'item.recovered',
   SCHEDULE_FIRED: 'schedule.fired',
   SCHEDULE_MISSED: 'schedule.missed',
   SCHEDULE_SKIPPED: 'schedule.skipped',
@@ -109,6 +110,9 @@ export const EVENT_TYPE = Object.freeze({
   PERMISSION_DOWNGRADED: 'permission.downgraded',
   TOOL_GRANT_REVOKED: 'tool.grant.revoked',
   GUARD_ERROR: 'guard.error',
+  // 验收器不可用/输出解析失败：保留 submitted 升级人工时记的事件（index.js work_finish 用；
+  // 此前漏在白名单外，appendEvent 抛错导致升级人工路径整个失效——装配测试抓出，2026-12-14 补）
+  REVIEW_UNAVAILABLE: 'review.unavailable',
   ITEM_TRACE_ROLLUP: 'item.trace.rollup',
   LEDGER_COMPACTED: 'ledger.compacted',
   LEDGER_SCRUBBED: 'ledger.scrubbed',

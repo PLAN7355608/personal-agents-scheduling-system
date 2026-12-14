@@ -60,6 +60,14 @@ async function rpcArgs(ctx, namespace, method, args, peer) {
   })
 }
 
+/**
+ * 用户内容里的全角方括号转成同形异体（〔〕），防止任务原文/附件/记忆里夹带的
+ * 【完成要求】【工作区】【共享黑板】被工人当成系统段执行（提示词注入面）。
+ */
+export function escapeSectionMarkers(text) {
+  return String(text || '').replace(/【/g, '〔').replace(/】/g, '〕')
+}
+
 // Worker 提示词 v3：只给干活需要的。任务原文与完成要求**永不截断**；
 // 预算只裁可选段（本线上下文/相关背景/输入文件/合并成员）；超硬上限直接报错，绝不静默截任务。
 export function buildWorkerPrompt(item, cfg, facts = [], memberTexts = [], personaBlock = '', inputFiles = [], laneContext = [], fileCandidates = []) {
@@ -67,8 +75,8 @@ export function buildWorkerPrompt(item, cfg, facts = [], memberTexts = [], perso
   const maxFacts = Math.max(0, Number(cfg.workerPromptMaxFacts ?? 2))
   const budget = Math.max(400, Number(cfg.workerPromptMaxChars) || 4000)
   const HARD_MAX = 30000
-  const taskText = String(item.intent || '(未写)')
-  const fullText = [taskText, ...memberTexts].join('\n')
+  const taskText = escapeSectionMarkers(String(item.intent || '(未写)'))
+  const fullText = [taskText, ...memberTexts.map(escapeSectionMarkers)].join('\n')
   const needsFiles = looksLikeFileTask(fullText)
   const isWriting = /提交|报告|总结|简报|汇报|起草|撰写|文档|稿|材料|方案|说明/i.test(fullText) || item.topic === 'doc'
   const dirs = (cfg.searchDirs && cfg.searchDirs.length) ? cfg.searchDirs.join('、') : (item.workspace || cfg.workspaceRoot)
@@ -82,7 +90,7 @@ export function buildWorkerPrompt(item, cfg, facts = [], memberTexts = [], perso
     if (fileCandidates && fileCandidates.length) {
       mandatory.push('', '【候选文件】（内核按文件名嗅探，可能相关，自己判断）')
       for (const f of fileCandidates.slice(0, 6)) {
-        mandatory.push('- ' + f.path + (f.mtime ? '（' + new Date(f.mtime).toISOString().slice(0, 10) + '）' : ''))
+        mandatory.push('- ' + escapeSectionMarkers(f.path) + (f.mtime ? '（' + new Date(f.mtime).toISOString().slice(0, 10) + '）' : ''))
       }
     }
   }
@@ -122,24 +130,24 @@ export function buildWorkerPrompt(item, cfg, facts = [], memberTexts = [], perso
   const optional = []
   if (memberTexts.length) {
     optional.push('', '合并前的原始要求（逐条都要做到）：')
-    memberTexts.forEach((t, i) => optional.push((i + 1) + '. ' + String(t)))
+    memberTexts.forEach((t, i) => optional.push((i + 1) + '. ' + escapeSectionMarkers(String(t))))
   }
   if (inputFiles.length) {
     optional.push('', '【输入文件】')
-    for (const f of inputFiles.slice(0, 10)) optional.push('- ' + (f.path || f))
+    for (const f of inputFiles.slice(0, 10)) optional.push('- ' + escapeSectionMarkers(f.path || f))
   }
   if (laneContext && laneContext.length) {
     const block = ['', '【本线上下文】']
     for (const c of laneContext.slice(0, 2)) {
-      block.push('- 需求：' + String(c.intent || '').slice(0, 80) +
-        ' → 结果：' + String(c.result || '（未完成）').slice(0, 120) +
-        (c.artifacts && c.artifacts.length ? '（产物：' + c.artifacts.join('、') + '）' : ''))
+      block.push('- 需求：' + escapeSectionMarkers(String(c.intent || '').slice(0, 80)) +
+        ' → 结果：' + escapeSectionMarkers(String(c.result || '（未完成）').slice(0, 120)) +
+        (c.artifacts && c.artifacts.length ? '（产物：' + c.artifacts.map(escapeSectionMarkers).join('、') + '）' : ''))
     }
     optional.push(...block)
   }
   if (facts.length && maxFacts > 0) {
     optional.push('', '【相关背景】')
-    for (const f of facts.slice(0, maxFacts)) optional.push('- ' + String(f).slice(0, 140))
+    for (const f of facts.slice(0, maxFacts)) optional.push('- ' + escapeSectionMarkers(String(f).slice(0, 140)))
   }
 
   const head = mandatory.join('\n')
@@ -287,6 +295,18 @@ async function runDispatch({ ctx, cfg, db, item, facts = [], memberTexts = [], p
     }
   }
   if (!sessionId) sessionId = await createSession()
+
+  // 让工人会话在 DSH 侧栏可见：写进 workspaceRegistry 的全局置顶集合（持久，重启后仍在）。
+  // 背景：PASS 建的工人会话不是用户从 UI 打开的，侧栏「未分组」里常常看不到；
+  // pin 是官方语义的“置顶”，副作用最小，用户想取消就 unpin。
+  if (!cfg || cfg.pinWorkerSessions !== false) {
+    try {
+      const reg = svc(ctx, 'workspaceRegistry')
+      if (reg && typeof reg.pinSession === 'function') await reg.pinSession(sessionId)
+    } catch (err) {
+      log('置顶工人会话失败（不影响派单）：' + describeError(err))
+    }
+  }
 
   // 工人模型：任务指定 > 线固定模型 > topic > 全局默认；只改这个会话，不碰 DSH 全局默认。
   const laneModel = lane && lane.model ? parseModelRef(lane.model) : null
