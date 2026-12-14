@@ -4,6 +4,19 @@
 > 每次推送必须同时更新本文件的中英两段，公开仓的版本要**先脱敏再同步**。
 > Cadence: roughly one push per week; the version is bumped **with** the push. Both the Chinese and English sections below are updated together, and the public mirror is desensitized before syncing.
 
+## v0.7.1 — 2026-12-14（CI 热修）
+
+### 中文
+- 修 CI 在 Ubuntu 上必挂的两个原因（与本机 Windows 无关）：
+  - 备份轮转测试用了 `+08:00` 绝对时刻判断「周一/1 号」，UTC 机器上会错日 → 改成按本地时间构造，任何时区都通过；
+  - `doc-numbers-check` 的文档数字过期（README / 评审指南 写 250 个用例、49 个测试文件）→ 更新为 341 / 63。
+- 本机补跑 `TZ=UTC` 验证：341/341 通过；`doc-numbers-check` 通过。
+
+### English
+- Fixed the two reasons GitHub Actions failed on Ubuntu (unrelated to the Windows dev box):
+  - the backup-rotation test used `+08:00` absolute instants to test “Monday / 1st of month”, which lands on the previous day under UTC → now constructs local-time dates and passes in any timezone;
+  - `doc-numbers-check` stale counts (README / 评审指南 said 250 tests, 49 test files) → updated to 341 / 63.
+- Verified locally with `TZ=UTC`: 341/341 pass; `doc-numbers-check` passes.
 ## v0.7.0 — 2026-12-14
 
 ### 中文
